@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""
-Cloudflare IP 优选工具 (TCP筛选 + IP可用性二次筛选 + HTTP检测 + curl带宽测速 + WxPusher通知)
-依赖：requests, curl, aiohttp
-配置文件：同目录下的 config.json
-结果保存到 ip.txt，并自动推送到 GitHub，同时批量更新到 Cloudflare DNS
-支持 Windows / Linux
-"""
-
 import requests
 import socket
 import time
@@ -19,39 +11,70 @@ import json
 import asyncio
 import aiohttp
 import ipaddress
+import warnings
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse
 from urllib3.exceptions import InsecureRequestWarning
 
-# 修复 Windows 下 ProactorEventLoop 残留任务报警
 if sys.platform == 'win32':
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-# 禁用 SSL 警告 (用于 HTTP 检测)
 requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
-# ===== 全局禁用 SSL 验证（解决证书问题）=====
-import functools
-original_get = requests.get
-original_post = requests.post
+_original_session_request = requests.Session.request
 
-def new_get(url, *args, **kwargs):
-    kwargs.setdefault('verify', False)
-    return original_get(url, *args, **kwargs)
+def _new_session_request(self, method, url, *args, **kwargs):
+    kwargs.setdefault("verify", False)
+    return _original_session_request(self, method, url, *args, **kwargs)
 
-def new_post(url, *args, **kwargs):
-    kwargs.setdefault('verify', False)
-    return original_post(url, *args, **kwargs)
+requests.Session.request = _new_session_request
 
-requests.get = new_get
-requests.post = new_post
-# ===========================================
+_original_unraisablehook = sys.unraisablehook
 
-# ==================== 预编译正则 ====================
+def _ignore_proactor_loop_closed(unraisable):
+    obj = unraisable.object
+    if (
+        unraisable.exc_type is RuntimeError
+        and str(unraisable.exc_value) == "Event loop is closed"
+        and getattr(obj, "__module__", None) == "asyncio.proactor_events"
+        and getattr(obj, "__qualname__", None) == "_ProactorBasePipeTransport.__del__"
+    ):
+        return
+    _original_unraisablehook(unraisable)
+
+sys.unraisablehook = _ignore_proactor_loop_closed
+
+_IS_TTY = hasattr(sys.stdout, 'isatty') and sys.stdout.isatty()
+_last_progress_len = 0
+
+def log(level, msg, end="\n"):
+    global _last_progress_len
+    line = f"[{time.strftime('%H:%M:%S')}] [{level}] {msg}"
+    if end == "\n" and level != "进度":
+        print(line)
+    elif end == "\n" and level == "进度":
+        if _IS_TTY:
+            pad = max(0, _last_progress_len - len(line))
+            print(f"\r{line}{' ' * pad}")
+        else:
+            print(line)
+        _last_progress_len = 0
+    elif _IS_TTY:
+        pad = max(0, _last_progress_len - len(line))
+        print(f"\r{line}{' ' * pad}", end="", flush=True)
+        _last_progress_len = len(line)
+
+def fail(msg, code=1):
+    log("错误", msg)
+    sys.exit(code)
+
+def _run_async(coro):
+    return asyncio.run(coro)
+
 NODE_PATTERN = re.compile(r"^(\d+\.\d+\.\d+\.\d+):(\d+)#(.+)$")
 IP_PORT_PATTERN = re.compile(r"^(\d+\.\d+\.\d+\.\d+):(\d+)#")
 
-# ==================== 国家代码映射表（全球覆盖）====================
 CN_TO_CODE = {
     "阿富汗": "AF", "奥兰群岛": "AX", "阿尔巴尼亚": "AL", "阿尔及利亚": "DZ",
     "美属萨摩亚": "AS", "安道尔": "AD", "安哥拉": "AO", "安圭拉": "AI",
@@ -124,202 +147,172 @@ CN_TO_CODE = {
     "赞比亚": "ZM", "津巴布韦": "ZW",
 }
 
-# 三位字母国家代码 → 两位字母国家代码（ISO 3166-1 alpha-3 → alpha-2）
 ALPHA3_TO_ALPHA2 = {
-    "AFG": "AF", "ALA": "AX", "ALB": "AL", "DZA": "DZ", "ASM": "AS",
-    "AND": "AD", "AGO": "AO", "AIA": "AI", "ATA": "AQ", "ATG": "AG",
-    "ARG": "AR", "ARM": "AM", "ABW": "AW", "AUS": "AU", "AUT": "AT",
-    "AZE": "AZ", "BHS": "BS", "BHR": "BH", "BGD": "BD", "BRB": "BB",
-    "BLR": "BY", "BEL": "BE", "BLZ": "BZ", "BEN": "BJ", "BMU": "BM",
-    "BTN": "BT", "BOL": "BO", "BIH": "BA", "BWA": "BW", "BVT": "BV",
-    "BRA": "BR", "IOT": "IO", "BRN": "BN", "BGR": "BG", "BFA": "BF",
-    "BDI": "BI", "KHM": "KH", "CMR": "CM", "CAN": "CA", "CPV": "CV",
-    "CYM": "KY", "CAF": "CF", "TCD": "TD", "CHL": "CL", "CHN": "CN",
-    "CXR": "CX", "CCK": "CC", "COL": "CO", "COM": "KM", "COG": "CG",
-    "COD": "CD", "COK": "CK", "CRI": "CR", "CIV": "CI", "HRV": "HR",
-    "CUB": "CU", "CYP": "CY", "CZE": "CZ", "DNK": "DK", "DJI": "DJ",
-    "DMA": "DM", "DOM": "DO", "ECU": "EC", "EGY": "EG", "SLV": "SV",
-    "GNQ": "GQ", "ERI": "ER", "EST": "EE", "ETH": "ET", "FLK": "FK",
-    "FRO": "FO", "FJI": "FJ", "FIN": "FI", "FRA": "FR", "GUF": "GF",
-    "PYF": "PF", "ATF": "TF", "GAB": "GA", "GMB": "GM", "GEO": "GE",
-    "DEU": "DE", "GHA": "GH", "GIB": "GI", "GRC": "GR", "GRL": "GL",
-    "GRD": "GD", "GLP": "GP", "GUM": "GU", "GTM": "GT", "GGY": "GG",
-    "GIN": "GN", "GNB": "GW", "GUY": "GY", "HTI": "HT", "HMD": "HM",
-    "VAT": "VA", "HND": "HN", "HKG": "HK", "HUN": "HU", "ISL": "IS",
-    "IND": "IN", "IDN": "ID", "IRN": "IR", "IRQ": "IQ", "IRL": "IE",
-    "IMN": "IM", "ISR": "IL", "ITA": "IT", "JAM": "JM", "JPN": "JP",
-    "JEY": "JE", "JOR": "JO", "KAZ": "KZ", "KEN": "KE", "KIR": "KI",
-    "PRK": "KP", "KOR": "KR", "KWT": "KW", "KGZ": "KG", "LAO": "LA",
-    "LVA": "LV", "LBN": "LB", "LSO": "LS", "LBR": "LR", "LBY": "LY",
-    "LIE": "LI", "LTU": "LT", "LUX": "LU", "MAC": "MO", "MKD": "MK",
-    "MDG": "MG", "MWI": "MW", "MYS": "MY", "MDV": "MV", "MLI": "ML",
-    "MLT": "MT", "MHL": "MH", "MTQ": "MQ", "MRT": "MR", "MUS": "MU",
-    "MYT": "YT", "MEX": "MX", "FSM": "FM", "MDA": "MD", "MCO": "MC",
-    "MNG": "MN", "MNE": "ME", "MSR": "MS", "MAR": "MA", "MOZ": "MZ",
-    "MMR": "MM", "NAM": "NA", "NRU": "NR", "NPL": "NP", "NLD": "NL",
-    "NCL": "NC", "NZL": "NZ", "NIC": "NI", "NER": "NE", "NGA": "NG",
-    "NIU": "NU", "NFK": "NF", "MNP": "MP", "NOR": "NO", "OMN": "OM",
-    "PAK": "PK", "PLW": "PW", "PSE": "PS", "PAN": "PA", "PNG": "PG",
-    "PRY": "PY", "PER": "PE", "PHL": "PH", "PCN": "PN", "POL": "PL",
-    "PRT": "PT", "PRI": "PR", "QAT": "QA", "REU": "RE", "ROU": "RO",
-    "RUS": "RU", "RWA": "RW", "BLM": "BL", "SHN": "SH", "KNA": "KN",
-    "LCA": "LC", "MAF": "MF", "SPM": "PM", "VCT": "VC", "WSM": "WS",
-    "SMR": "SM", "STP": "ST", "SAU": "SA", "SEN": "SN", "SRB": "RS",
-    "SYC": "SC", "SLE": "SL", "SGP": "SG", "SXM": "SX", "SVK": "SK",
-    "SVN": "SI", "SLB": "SB", "SOM": "SO", "ZAF": "ZA", "SGS": "GS",
-    "SSD": "SS", "ESP": "ES", "LKA": "LK", "SDN": "SD", "SUR": "SR",
-    "SJM": "SJ", "SWZ": "SZ", "SWE": "SE", "CHE": "CH", "SYR": "SY",
-    "TWN": "TW", "TJK": "TJ", "TZA": "TZ", "THA": "TH", "TLS": "TL",
-    "TGO": "TG", "TKL": "TK", "TON": "TO", "TTO": "TT", "TUN": "TN",
-    "TUR": "TR", "TKM": "TM", "TCA": "TC", "TUV": "TV", "UGA": "UG",
-    "UKR": "UA", "ARE": "AE", "GBR": "GB", "USA": "US", "UMI": "UM",
-    "URY": "UY", "UZB": "UZ", "VUT": "VU", "VEN": "VE", "VNM": "VN",
-    "VGB": "VG", "VIR": "VI", "WLF": "WF", "ESH": "EH", "YEM": "YE",
-    "ZMB": "ZM", "ZWE": "ZW",
+      "HKG": "HK", "MFM": "MO", "TPE": "TW", "KHH": "TW",
+      "SIN": "SG",
+      "JHB": "MY", "KUL": "MY", "KCH": "MY",
+      "BWN": "BN",
+      "NRT": "JP", "KIX": "JP", "FUK": "JP", "OKA": "JP",
+      "ICN": "KR",
+      "BKK": "TH", "CNX": "TH", "URT": "TH",
+      "DPS": "ID", "CGK": "ID", "MLG": "ID", "JOG": "ID",
+      "MNL": "PH", "CEB": "PH", "CGY": "PH", "CRK": "PH",
+      "DAD": "VN", "HAN": "VN", "SGN": "VN",
+      "PNH": "KH", "VTE": "LA",
+      "KTM": "NP", "CMB": "LK", "MLE": "MV",
+      "DAC": "BD", "CGP": "BD", "PBH": "BT",
+      "DEL": "IN", "BOM": "IN", "BLR": "IN", "MAA": "IN", "CCU": "IN", "HYD": "IN", "AMD": "IN",
+      "IXC": "IN", "CNN": "IN", "KNU": "IN", "COK": "IN", "NAG": "IN", "PAT": "IN",
+      "AGR": "IN", "CJB": "IN", "BBI": "IN", "PNQ": "IN", "JRG": "IN", "BDQ": "IN",
+      "UDR": "IN", "AIP": "IN", "LUH": "IN", "JAI": "IN", "TEZ": "IN",
+      "ISB": "PK", "KHI": "PK", "LHE": "PK",
+      "ADL": "AU", "BNE": "AU", "CBR": "AU", "HBA": "AU", "MEL": "AU", "PER": "AU", "SYD": "AU",
+      "AKL": "NZ", "CHC": "NZ", "WLG": "NZ",
+      "SUV": "FJ", "NOU": "NC", "PPT": "PF", "GUM": "GU",
+      "ULN": "MN",
+      "CGD": "CN", "FUO": "CN", "FOC": "CN", "CAN": "CN", "HAK": "CN", "SJW": "CN", "TNA": "CN",
+      "PKX": "CN", "TAO": "CN", "SHA": "CN", "KHN": "CN", "SZX": "CN", "KWE": "CN", "HGH": "CN",
+      "CZX": "CN", "KMG": "CN", "CGO": "CN", "TYN": "CN", "CSX": "CN", "DLC": "CN", "CKG": "CN",
+      "XFN": "CN", "JXG": "CN", "XIY": "CN", "TEN": "CN", "HYN": "CN", "CTU": "CN", "ACX": "CN",
+      "LYA": "CN", "AVA": "CN", "LHW": "CN", "WUH": "CN",
+      "LAX": "US", "SFO": "US", "SJC": "US", "SAN": "US", "SMF": "US", "PHX": "US", "ANC": "US",
+      "DEN": "US", "JAX": "US", "MIA": "US", "TLH": "US", "TPA": "US", "ATL": "US", "HNL": "US",
+      "ORD": "US", "IND": "US", "BGR": "US", "BOS": "US", "DTW": "US", "MSP": "US", "MCI": "US",
+      "STL": "US", "OMA": "US", "LAS": "US", "EWR": "US", "ABQ": "US", "BUF": "US", "CLT": "US",
+      "RDU": "US", "CLE": "US", "CMH": "US", "OKC": "US", "PDX": "US", "PHL": "US", "PIT": "US",
+      "FSD": "US", "MEM": "US", "BNA": "US", "AUS": "US", "DFW": "US", "IAH": "US", "SAT": "US",
+      "SLC": "US", "IAD": "US", "ORF": "US", "RIC": "US", "SEA": "US", "CVG": "US",
+      "YYC": "CA", "YVR": "CA", "YWG": "CA", "YHZ": "CA", "YOW": "CA", "YYZ": "CA", "YUL": "CA", "YXE": "CA",
+      "GDL": "MX", "MEX": "MX", "QRO": "MX", "MTY": "MX",
+      "GUA": "GT", "SAP": "HN", "TGU": "HN", "SJO": "CR", "PTY": "PA",
+      "KIN": "JM", "STI": "DO", "SDQ": "DO", "SJU": "PR",
+      "BGI": "BB", "POS": "TT", "GND": "GD",
+      "LHR": "GB", "MAN": "GB",
+      "FRA": "DE", "MUC": "DE", "TXL": "DE", "DUS": "DE", "HAM": "DE", "STR": "DE",
+      "CDG": "FR", "BOD": "FR", "LYS": "FR", "MRS": "FR",
+      "AMS": "NL", "BRU": "BE", "LUX": "LU", "GVA": "CH", "ZRH": "CH",
+      "VIE": "AT", "PRG": "CZ", "WAW": "PL", "WRO": "PL", "BUD": "HU", "OTP": "RO", "SOF": "BG",
+      "ZAG": "HR", "BEG": "RS", "SKP": "MK", "ATH": "GR", "SKG": "GR", "MLA": "MT", "LCA": "CY",
+      "KEF": "IS", "OSL": "NO", "ARN": "SE", "GOT": "SE", "HEL": "FI", "CPH": "DK",
+      "TLL": "EE", "RIX": "LV", "VNO": "LT", "MSQ": "BY", "KBP": "UA", "KIV": "MD",
+      "DUB": "IE", "LIS": "PT", "MAD": "ES", "BCN": "ES", "FCO": "IT", "MXP": "IT", "PMO": "IT",
+      "IST": "TR", "ADB": "TR", "TBS": "GE", "EVN": "AM", "GYD": "AZ", "LLK": "AZ",
+      "TIA": "AL", "LJU": "SI", "PRN": "XK",
+      "DXB": "AE", "BAH": "BH", "DOH": "QA", "KWI": "KW", "MCT": "OM",
+      "RUH": "SA", "JED": "SA", "DMM": "SA",
+      "AMM": "JO", "BEY": "LB",
+      "BGW": "IQ", "BSR": "IQ", "EBL": "IQ", "NJF": "IQ", "XNH": "IQ", "ISU": "IQ",
+      "TLV": "IL", "HFA": "IL", "ZDM": "PS",
+      "ALA": "KZ", "NQZ": "KZ", "AKX": "KZ",
+      "FRU": "KG", "DYU": "TJ",
+      "DME": "RU", "LED": "RU",
+      "CAI": "EG",
+      "ALG": "DZ", "AAE": "DZ", "CZL": "DZ", "ORN": "DZ",
+      "TUN": "TN",
+      "JNB": "ZA", "CPT": "ZA", "DUR": "ZA",
+      "LOS": "NG",
+      "NBO": "KE", "MBA": "KE",
+      "ADD": "ET",
+      "DAR": "TZ",
+      "ACC": "GH",
+      "ABJ": "CI", "ASK": "CI",
+      "DKR": "SN", "OUA": "BF", "GBE": "BW",
+      "LAD": "AO", "FIH": "CD", "KGL": "RW", "EBB": "UG",
+      "TNR": "MG", "LLW": "MW", "MPM": "MZ", "WDH": "NA",
+      "LUN": "ZM", "HRE": "ZW",
+      "MRU": "MU", "RUN": "RE", "JIB": "DJ", "DLA": "CM",
+      "EZE": "AR", "COR": "AR", "NQN": "AR",
+      "SCL": "CL", "ARI": "CL",
+      "BOG": "CO", "BAQ": "CO", "CLO": "CO", "MDE": "CO",
+      "LIM": "PE",
+      "UIO": "EC", "GYE": "EC",
+      "GRU": "BR", "GIG": "BR", "BSB": "BR", "CNF": "BR", "VCP": "BR", "CWB": "BR", "POA": "BR",
+      "REC": "BR", "SSA": "BR", "FOR": "BR", "MAO": "BR", "BEL": "BR", "FLN": "BR", "VIX": "BR",
+      "QWJ": "BR", "ARU": "BR", "CAW": "BR", "CGB": "BR", "JOI": "BR", "JDO": "BR", "PMW": "BR",
+      "RAO": "BR", "SJP": "BR", "SJK": "BR", "SOD": "BR", "UDI": "BR", "XAP": "BR", "NVT": "BR",
+      "CFC": "BR", "GYN": "BR",
+      "ASU": "PY", "LPB": "BO", "GEO": "GY", "PBM": "SR"
 }
 
-# 构建两位有效代码集合，用于快速校验
 CODE_SET = set(CN_TO_CODE.values())
-
-
-# ==================== 加载配置文件 ====================
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
 
 def load_config():
-    """加载 config.json 配置文件，缺失必填字段时抛出异常"""
     defaults = {
-        "USE_GLOBAL_MODE": True,
-        "GLOBAL_TOP_N": 15,
-        "PER_COUNTRY_TOP_N": 1,
-        "BANDWIDTH_CANDIDATES": 150,
-        "TCP_PROBES": 1,
-        "MIN_SUCCESS_RATE": 1.0,
-        "TCP_LATENCY_WEIGHT": 0.0,
-        "TIMEOUT": 2.0,
-        "SOCKET_DEFAULT_TIMEOUT": 3,
-        "PROGRESS_PRINT_INTERVAL": 1,
-        "FILTER_COUNTRIES_ENABLED": False,
-        "ALLOWED_COUNTRIES": ["US"],
-        "PRE_FILTER_BLOCKED_ENABLED": True,
-        "PRE_FILTER_BLOCKED_COUNTRIES": ["CN"],
-        "PRE_FILTER_PORT_ENABLED": True,
-        "PRE_FILTER_PORTS": [443],
-        "ENABLE_WXPUSHER": True,
+        "USE_GLOBAL_MODE": True, "GLOBAL_TOP_N": 15, "PER_COUNTRY_TOP_N": 1,
+        "BANDWIDTH_CANDIDATES": 300, "TCP_PROBES": 1, "MIN_SUCCESS_RATE": 1.0,
+        "TCP_LATENCY_WEIGHT": 8.0, "TIMEOUT": 3.0, "SOCKET_DEFAULT_TIMEOUT": 3,
+        "PROGRESS_PRINT_INTERVAL": 1, "FILTER_COUNTRIES_ENABLED": False,
+        "ALLOWED_COUNTRIES": ["HK"], "PRE_FILTER_BLOCKED_ENABLED": True,
+        "PRE_FILTER_BLOCKED_COUNTRIES": ["CN"], "PRE_FILTER_PORT_ENABLED": True,
+        "PRE_FILTER_PORTS": [443], "ENABLE_WXPUSHER": True,
         "WXPUSHER_APP_TOKEN": "your_app_token_here",
         "WXPUSHER_UIDS": ["your_uid_here"],
         "WXPUSHER_API_URL": "https://wxpusher.zjiecode.com/api/send/message",
-        "NOTIFY_TIMEOUT": 3,
-        "NOTIFY_CONNECT_TIMEOUT": 3,
-        "CF_ENABLED": True,
-        "CF_API_TOKEN": "your_CF_API_TOKEN",
-        "CF_ZONE_ID": "your_CF_ZONE_ID",
-        "CF_DNS_RECORD_NAME": "your_CF_DNS_RECORD_NAME",
-        "CF_TTL": 60,
-        "CF_PROXIED": False,
-        "CF_DNS_CONNECT_TIMEOUT": 3,
-        "CF_DNS_READ_TIMEOUT": 3,
+        "NOTIFY_TIMEOUT": 3, "NOTIFY_CONNECT_TIMEOUT": 3, "CF_ENABLED": False,
+        "CF_API_TOKEN": "your_CF_API_TOKEN", "CF_ZONE_ID": "your_CF_ZONE_ID",
+        "CF_DNS_RECORD_NAME": "your_CF_DNS_RECORD_NAME", "CF_TTL": 60,
+        "CF_PROXIED": False, "CF_DNS_CONNECT_TIMEOUT": 3, "CF_DNS_READ_TIMEOUT": 3,
         "DNS_RECORD_TYPE": "TXT",
         "ADDITIONAL_SOURCES": [
-    {
-        "url": "https://zip.cm.edu.kg/all.txt",
-        "enabled": True
-    },
-    {
-        "url": "https://countrymerge.pages.dev/all.txt",
-        "enabled": True
-    }
-],
-        "FETCH_MAX_RETRIES": 3,
-        "FETCH_RETRY_DELAY": 3,
-        "FETCH_TIMEOUT": 3,
-        "FETCH_CONNECT_TIMEOUT": 3,
-        "IP_CALIBRATION_ENABLED": False,
-        "TOKEN_FAILURE_THRESHOLD": 3,
-        "IP_CALIBRATION_MIN_INTERVAL": 0.1,
+            {"url": "https://zip.cm.edu.kg/all.txt", "enabled": True},
+            {"url": "https://countrymerge.pages.dev/all.txt", "enabled": True}
+        ],
+        "FETCH_MAX_RETRIES": 3, "FETCH_RETRY_DELAY": 3, "FETCH_TIMEOUT": 3,
+        "FETCH_CONNECT_TIMEOUT": 3, "IP_CALIBRATION_ENABLED": False,
+        "TOKEN_FAILURE_THRESHOLD": 3, "IP_CALIBRATION_MIN_INTERVAL": 0.1,
+        "IP_CALIBRATION_REQUEST_TIMEOUT": 3,
         "IP_CALIBRATION_TOKEN_FILE": "valid_tokens.txt",
         "IP_CALIBRATION_CACHE_FILE": "ipinfo_cache.txt",
-        "OUTPUT_FILE": "ip.txt",
-        "ENABLE_LOGGING": False,
-        "LOG_FILE": "cfnb.log",
-        "FORCE_DIRECT": False,
-        "TEST_AVAILABILITY": True,
-        "AVAILABILITY_CHECK_API": "https://api.090227.xyz/check",
-        "AVAILABILITY_TIMEOUT": 3,
-        "AVAILABILITY_CONNECT_TIMEOUT": 3,
-        "AVAILABILITY_RETRY_MAX": 2,
-        "AVAILABILITY_RETRY_DELAY": 3,
-        "AVAILABILITY_INNER_RETRY_ENABLED": True,
-        "AVAILABILITY_INNER_RETRY_MAX": 2,
-        "AVAILABILITY_INNER_RETRY_DELAY": 3,
-        "HTTP_TEST_ENABLED": True,
-        "HTTP_TEST_TIMEOUT": 3,
-        "HTTP_TEST_CONNECT_TIMEOUT": 3,
-        "HTTP_TEST_MAX_ROUNDS": 2,
-        "HTTP_TEST_ROUND_DELAY": 3,
-        "HTTP_TEST_INNER_RETRY_ENABLED": True,
-        "HTTP_TEST_MAX_RETRIES": 2,
-        "HTTP_TEST_RETRY_DELAY": 3,
-        "HTTP_TEST_METHOD": "HEAD",
-        "HTTP_LATENCY_WEIGHT": 3.0,
-        "JITTER_WEIGHT": 3.0,
-        "HTTP_JITTER_SAMPLES": 3,
-        "FILTER_IPV6_AVAILABILITY": True,
+        "OUTPUT_FILE": "ip.txt", "ENABLE_LOGGING": False, "LOG_FILE": "cfnb.log",
+        "FORCE_DIRECT": False, "USER_AGENT": DEFAULT_UA, "TEST_AVAILABILITY": True,
+        "PROBE_HOST": "cloudflare-ech.com", "PROBE_PATH": "/cdn-cgi/trace",
+        "AVAILABILITY_TIMEOUT": 3, "AVAILABILITY_CONNECT_TIMEOUT": 3,
+        "AVAILABILITY_RETRY_MAX": 3, "AVAILABILITY_RETRY_DELAY": 3,
+        "AVAILABILITY_INNER_RETRY_ENABLED": True, "AVAILABILITY_INNER_RETRY_MAX": 3,
+        "AVAILABILITY_INNER_RETRY_DELAY": 3, "AVAILABILITY_TEST_ROUNDS": 3,
+        "HTTP_LATENCY_ENABLED": False, "HTTP_LATENCY_WEIGHT": 12.0,
+        "JITTER_WEIGHT": 10.0, "OUTPUT_FILTER_COUNTRIES_ENABLED": False,
+        "OUTPUT_ALLOWED_COUNTRIES": ["HK"], "FILTER_IPV6_AVAILABILITY": True,
         "FILTER_BLOCKED_COUNTRIES_ENABLED": True,
         "BLOCKED_COUNTRIES": [
             "BD", "BI", "BY", "CD", "CF", "CN", "CU", "DE", "ET", "HK",
             "IR", "KP", "LY", "MO", "NG", "NL", "PK", "RU", "SD", "SO",
             "SY", "TH", "TW", "UA", "VE", "VN", "YE", "ZW"
         ],
-        "DNS_IP_RISK_FILTER_ENABLED": False,
-        "DNS_IP_RISK_MAX_LEVEL": "高风险",
-        "DNS_UPDATE_TARGET_COUNT": 15,
-        "BANDWIDTH_SIZE_MB": 1.0,
-        "BANDWIDTH_TIMEOUT": 3,
-        "BANDWIDTH_RETRY_MAX": 2,
-        "BANDWIDTH_RETRY_DELAY": 3,
+        "DNS_IP_RISK_FILTER_ENABLED": False, "DNS_IP_RISK_MAX_LEVEL": "高风险",
+        "IP_RISK_TIMEOUT": 3, "IPAPI_IS_KEY": "", "DNS_UPDATE_TARGET_COUNT": 15,
+        "BANDWIDTH_SIZE_MB": 1.0, "BANDWIDTH_NODE_INTERVAL": 0, "BANDWIDTH_TIMEOUT": 3,
+        "BANDWIDTH_RETRY_MAX": 3, "BANDWIDTH_RETRY_DELAY": 3,
         "BANDWIDTH_URL_TEMPLATE": "{scheme}://speed.cloudflare.com:{port}/__down?bytes={bytes}",
-        "BANDWIDTH_PROCESS_BUFFER": 2,
-        "BANDWIDTH_CONNECT_TIMEOUT": 3,
-        "SPEED_WEIGHT": 3.0,
-        "IP_CALIBRATION_CONCURRENCY": 300,
-        "MAX_WORKERS": 300,
-        "AVAILABILITY_WORKERS": 32,
-        "FALLBACK_WORKERS": 32,
-        "BANDWIDTH_WORKERS": 3,
-        "HTTP_TEST_WORKERS": 32,
-        "DNS_UPDATE_MAX_RETRIES": 3,
-        "DNS_UPDATE_RETRY_DELAY": 3,
-        "GITHUB_SYNC_MAX_RETRIES": 3,
-        "GITHUB_SYNC_RETRY_DELAY": 3,
-        "GIT_SYNC_PROCESS_TIMEOUT": 180,
-        "AD_HEADER_ENABLED": False,
-        "AD_HEADER_LINES": [],
-        "AD_FOOTER_ENABLED": False,
-        "AD_FOOTER_LINES": [],
-        "AD_PERLINE_ENABLED": False,
-        "AD_PERLINE_TEXT": "",
-        "IP_TXT_SHOW_BANDWIDTH": False,
-        "IP_TXT_SHOW_HTTP_LATENCY": False,
-        "IP_TXT_SHOW_HTTP_JITTER": False,
-        "IP_TXT_SHOW_LATENCY": False,
+        "BANDWIDTH_PROCESS_BUFFER": 3, "BANDWIDTH_CONNECT_TIMEOUT": 3,
+        "SPEED_WEIGHT": 3.0, "IP_CALIBRATION_CONCURRENCY": 300,
+        "MAX_WORKERS": 300, "AVAILABILITY_WORKERS": 300, "FALLBACK_WORKERS": 300,
+        "BANDWIDTH_WORKERS": 1, "IP_RISK_WORKERS": 300,
+        "DNS_UPDATE_MAX_RETRIES": 3, "DNS_UPDATE_RETRY_DELAY": 3,
+        "GITHUB_SYNC_MAX_RETRIES": 3, "GITHUB_SYNC_RETRY_DELAY": 3,
+        "GIT_SYNC_PROCESS_TIMEOUT": 60, "AD_HEADER_ENABLED": False,
+        "AD_HEADER_LINES": [], "AD_FOOTER_ENABLED": False, "AD_FOOTER_LINES": [],
+        "AD_PERLINE_ENABLED": False, "AD_PERLINE_TEXT": "",
+        "IP_TXT_SHOW_BANDWIDTH": False, "IP_TXT_SHOW_HTTP_LATENCY": False,
+        "IP_TXT_SHOW_HTTP_JITTER": False, "IP_TXT_SHOW_LATENCY": False,
     }
-
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             config = json.load(f)
     except FileNotFoundError:
-        print(f"未找到配置文件 {CONFIG_FILE}，将使用内置默认配置运行。")
-        print(f"你可根据需要创建 config.json 文件（参考文档），程序会自动识别。")
+        log("警告", f"未找到配置文件 {CONFIG_FILE}，使用内置默认配置")
         return defaults
     except json.JSONDecodeError as e:
-        print(f"错误：配置文件格式不正确 - {e}")
+        log("错误", f"配置文件格式不正确 - {e}")
         sys.exit(1)
-
-    for key, value in defaults.items():
-        if key not in config:
-            config[key] = value
-            print(f"配置项 {key} 未设置，使用默认值：{value}")
-
+    missing = [k for k in defaults if k not in config]
+    if missing:
+        for k in missing:
+            config[k] = defaults[k]
+        log("警告", f"配置缺失 {len(missing)} 项：{', '.join(missing)}")
     return config
 
 cfg = load_config()
@@ -362,14 +355,17 @@ FETCH_CONNECT_TIMEOUT = cfg["FETCH_CONNECT_TIMEOUT"]
 IP_CALIBRATION_ENABLED = cfg["IP_CALIBRATION_ENABLED"]
 TOKEN_FAILURE_THRESHOLD = cfg["TOKEN_FAILURE_THRESHOLD"]
 IP_CALIBRATION_MIN_INTERVAL = cfg["IP_CALIBRATION_MIN_INTERVAL"]
+IP_CALIBRATION_REQUEST_TIMEOUT = cfg["IP_CALIBRATION_REQUEST_TIMEOUT"]
 IP_CALIBRATION_TOKEN_FILE = cfg["IP_CALIBRATION_TOKEN_FILE"]
 IP_CALIBRATION_CACHE_FILE = cfg["IP_CALIBRATION_CACHE_FILE"]
-OUTPUT_FILE = cfg["OUTPUT_FILE"]
+OUTPUT_FILE = os.path.join(BASE_DIR, cfg["OUTPUT_FILE"])
 ENABLE_LOGGING = cfg["ENABLE_LOGGING"]
 LOG_FILE = cfg["LOG_FILE"]
 FORCE_DIRECT = cfg["FORCE_DIRECT"]
+USER_AGENT = cfg["USER_AGENT"] or DEFAULT_UA
 TEST_AVAILABILITY = cfg["TEST_AVAILABILITY"]
-AVAILABILITY_CHECK_API = cfg["AVAILABILITY_CHECK_API"]
+PROBE_HOST = cfg["PROBE_HOST"]
+PROBE_PATH = cfg["PROBE_PATH"]
 AVAILABILITY_TIMEOUT = cfg["AVAILABILITY_TIMEOUT"]
 AVAILABILITY_CONNECT_TIMEOUT = cfg["AVAILABILITY_CONNECT_TIMEOUT"]
 AVAILABILITY_RETRY_MAX = cfg["AVAILABILITY_RETRY_MAX"]
@@ -377,25 +373,22 @@ AVAILABILITY_RETRY_DELAY = cfg["AVAILABILITY_RETRY_DELAY"]
 AVAILABILITY_INNER_RETRY_ENABLED = cfg["AVAILABILITY_INNER_RETRY_ENABLED"]
 AVAILABILITY_INNER_RETRY_MAX = cfg["AVAILABILITY_INNER_RETRY_MAX"]
 AVAILABILITY_INNER_RETRY_DELAY = cfg["AVAILABILITY_INNER_RETRY_DELAY"]
-HTTP_TEST_ENABLED = cfg["HTTP_TEST_ENABLED"]
-HTTP_TEST_TIMEOUT = cfg["HTTP_TEST_TIMEOUT"]
-HTTP_TEST_CONNECT_TIMEOUT = cfg["HTTP_TEST_CONNECT_TIMEOUT"]
-HTTP_TEST_MAX_ROUNDS = cfg["HTTP_TEST_MAX_ROUNDS"]
-HTTP_TEST_ROUND_DELAY = cfg["HTTP_TEST_ROUND_DELAY"]
-HTTP_TEST_INNER_RETRY_ENABLED = cfg["HTTP_TEST_INNER_RETRY_ENABLED"]
-HTTP_TEST_MAX_RETRIES = cfg["HTTP_TEST_MAX_RETRIES"]
-HTTP_TEST_RETRY_DELAY = cfg["HTTP_TEST_RETRY_DELAY"]
-HTTP_TEST_METHOD = cfg["HTTP_TEST_METHOD"]
+AVAILABILITY_TEST_ROUNDS = cfg["AVAILABILITY_TEST_ROUNDS"]
+HTTP_LATENCY_ENABLED = cfg["HTTP_LATENCY_ENABLED"]
 HTTP_LATENCY_WEIGHT = cfg["HTTP_LATENCY_WEIGHT"]
 JITTER_WEIGHT = cfg["JITTER_WEIGHT"]
-HTTP_JITTER_SAMPLES = cfg["HTTP_JITTER_SAMPLES"]
+OUTPUT_FILTER_COUNTRIES_ENABLED = cfg["OUTPUT_FILTER_COUNTRIES_ENABLED"]
+OUTPUT_ALLOWED_COUNTRIES = cfg["OUTPUT_ALLOWED_COUNTRIES"]
 FILTER_IPV6_AVAILABILITY = cfg["FILTER_IPV6_AVAILABILITY"]
 FILTER_BLOCKED_COUNTRIES_ENABLED = cfg["FILTER_BLOCKED_COUNTRIES_ENABLED"]
 BLOCKED_COUNTRIES = cfg["BLOCKED_COUNTRIES"]
 DNS_IP_RISK_FILTER_ENABLED = cfg["DNS_IP_RISK_FILTER_ENABLED"]
 DNS_IP_RISK_MAX_LEVEL = cfg["DNS_IP_RISK_MAX_LEVEL"]
+IP_RISK_TIMEOUT = cfg["IP_RISK_TIMEOUT"]
+IPAPI_IS_KEY = cfg["IPAPI_IS_KEY"]
 DNS_UPDATE_TARGET_COUNT = cfg["DNS_UPDATE_TARGET_COUNT"]
 BANDWIDTH_SIZE_MB = cfg["BANDWIDTH_SIZE_MB"]
+BANDWIDTH_NODE_INTERVAL = cfg["BANDWIDTH_NODE_INTERVAL"]
 BANDWIDTH_TIMEOUT = cfg["BANDWIDTH_TIMEOUT"]
 BANDWIDTH_RETRY_MAX = cfg["BANDWIDTH_RETRY_MAX"]
 BANDWIDTH_RETRY_DELAY = cfg["BANDWIDTH_RETRY_DELAY"]
@@ -408,7 +401,7 @@ MAX_WORKERS = cfg["MAX_WORKERS"]
 AVAILABILITY_WORKERS = cfg["AVAILABILITY_WORKERS"]
 FALLBACK_WORKERS = cfg["FALLBACK_WORKERS"]
 BANDWIDTH_WORKERS = cfg["BANDWIDTH_WORKERS"]
-HTTP_TEST_WORKERS = cfg["HTTP_TEST_WORKERS"]
+IP_RISK_WORKERS = cfg["IP_RISK_WORKERS"]
 DNS_UPDATE_MAX_RETRIES = cfg["DNS_UPDATE_MAX_RETRIES"]
 DNS_UPDATE_RETRY_DELAY = cfg["DNS_UPDATE_RETRY_DELAY"]
 GITHUB_SYNC_MAX_RETRIES = cfg["GITHUB_SYNC_MAX_RETRIES"]
@@ -432,7 +425,56 @@ if FORCE_DIRECT:
 
 socket.setdefaulttimeout(SOCKET_DEFAULT_TIMEOUT)
 
-# ==================== 单实例锁（文件锁，跨平台） ====================
+def _parse_trace_text(text):
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+class PinnedResolver(aiohttp.abc.AbstractResolver):
+    def __init__(self, ip, port):
+        self.ip = ip
+        self.port = port
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        return [{"hostname": host, "host": self.ip, "port": self.port,
+                 "family": socket.AF_INET, "proto": 0, "flags": 0}]
+    async def close(self):
+        pass
+
+class MutablePinnedResolver(aiohttp.abc.AbstractResolver):
+    def __init__(self):
+        self.ip = None
+        self.port = None
+    def set_target(self, ip, port):
+        self.ip = ip
+        self.port = port
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        return [{"hostname": host, "host": self.ip, "port": self.port,
+                 "family": socket.AF_INET, "proto": 0, "flags": 0}]
+    async def close(self):
+        pass
+
+async def _local_probe_async(session, timeout):
+    try:
+        start = time.time()
+        async with session.get(
+            f"https://{PROBE_HOST}{PROBE_PATH}",
+            timeout=aiohttp.ClientTimeout(total=None, connect=AVAILABILITY_CONNECT_TIMEOUT,
+                                          sock_connect=AVAILABILITY_CONNECT_TIMEOUT, sock_read=timeout),
+            allow_redirects=False,
+        ) as r:
+            text = await r.text()
+            elapsed_ms = (time.time() - start) * 1000
+            trace = _parse_trace_text(text) if r.status == 200 else {}
+            return {"status": r.status, "headers": r.headers, "trace": trace,
+                    "ua": r.request_info.headers.get("User-Agent", "") or "",
+                    "error": None, "elapsed_ms": elapsed_ms}
+    except Exception as e:
+        return {"status": None, "headers": {}, "trace": {}, "ua": "", "error": str(e), "elapsed_ms": None}
+
 _LOCK_FILE_HANDLE = None
 _LOCK_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".run.lock")
 
@@ -450,10 +492,8 @@ def acquire_single_instance():
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (OSError, IOError):
         if f is not None:
-            try:
-                f.close()
-            except Exception:
-                pass
+            try: f.close()
+            except Exception: pass
         return False
     _LOCK_FILE_HANDLE = f
     return True
@@ -472,116 +512,126 @@ def release_single_instance():
             fcntl.flock(_LOCK_FILE_HANDLE.fileno(), fcntl.LOCK_UN)
     except Exception:
         pass
-    try:
-        _LOCK_FILE_HANDLE.close()
-    except Exception:
-        pass
+    try: _LOCK_FILE_HANDLE.close()
+    except Exception: pass
     _LOCK_FILE_HANDLE = None
-    # 尝试删除锁文件，失败忽略（Windows 上可能被别的实例占用）
-    try:
-        os.remove(_LOCK_FILE_PATH)
-    except Exception:
-        pass
-
-# ====================================================
+    try: os.remove(_LOCK_FILE_PATH)
+    except Exception: pass
 
 def send_wxpusher_notification(content, summary):
     if not ENABLE_WXPUSHER:
         return
     try:
-        payload = {
-            "appToken": WXPUSHER_APP_TOKEN,
-            "content": content,
-            "summary": summary,
-            "uids": WXPUSHER_UIDS
-        }
-        headers = {"Content-Type": "application/json; charset=utf-8"}
-        resp = requests.post(
-            WXPUSHER_API_URL,
-            data=json.dumps(payload),
-            headers=headers,
-            timeout=(NOTIFY_CONNECT_TIMEOUT, NOTIFY_TIMEOUT)
-        )
+        payload = {"appToken": WXPUSHER_APP_TOKEN, "content": content, "summary": summary, "uids": WXPUSHER_UIDS}
+        headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": USER_AGENT}
+        resp = requests.post(WXPUSHER_API_URL, data=json.dumps(payload), headers=headers,
+                             timeout=(NOTIFY_CONNECT_TIMEOUT, NOTIFY_TIMEOUT))
         if resp.status_code == 200:
-            print("微信通知已发送")
+            log("信息", "微信通知已发送")
         else:
-            print(f"微信通知发送失败: {resp.status_code}")
+            log("错误", f"微信通知发送失败: {resp.status_code}")
     except Exception as e:
-        print(f"微信通知异常: {e}")
+        log("错误", f"微信通知异常: {e}")
 
-# ==================== IP 风险等级查询 ====================
-RISK_LEVEL_ORDER = {
-    "极度纯净": 0,
-    "纯净": 1,
-    "轻微风险": 2,
-    "高风险": 3,
-    "极度危险": 4,
-}
+RISK_LEVEL_ORDER = {"极度纯净": 0, "纯净": 1, "轻微风险": 2, "高风险": 3, "极度危险": 4}
 
-def get_ip_risk_level(ip):
-    """查询单个 IP 的风险等级字符串，失败返回 '未知'"""
-    url = f"https://api.ipapi.is/?q={ip}"
-    try:
-        resp = requests.get(url, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception:
-        return "未知"
-
+def _compute_risk_level(data):
     company_score = data.get("company", {}).get("abuser_score")
     asn_score = data.get("asn", {}).get("abuser_score")
     security_flags = {
-        "is_crawler": data.get("is_crawler", False),
-        "is_proxy": data.get("is_proxy", False),
-        "is_vpn": data.get("is_vpn", False),
-        "is_tor": data.get("is_tor", False),
-        "is_abuser": data.get("is_abuser", False),
-        "is_bogon": data.get("is_bogon", False),
+        "is_crawler": data.get("is_crawler", False), "is_proxy": data.get("is_proxy", False),
+        "is_vpn": data.get("is_vpn", False), "is_tor": data.get("is_tor", False),
+        "is_abuser": data.get("is_abuser", False), "is_bogon": data.get("is_bogon", False),
     }
-
     def extract_score(score_str):
         if not score_str:
             return 0.0
         match = re.match(r"([\d.]+)\s*\(([^)]+)\)", str(score_str).strip())
         if match:
             return float(match.group(1))
-        try:
-            return float(score_str)
-        except (ValueError, TypeError):
-            return 0.0
-
+        try: return float(score_str)
+        except (ValueError, TypeError): return 0.0
     company = extract_score(company_score)
     asn = extract_score(asn_score)
     base_score = ((company + asn) / 2) * 5
-
-    risk_count = sum(1 for key in ["is_crawler", "is_proxy", "is_vpn", "is_tor", "is_abuser"]
-                     if security_flags.get(key, False))
+    risk_count = sum(1 for key in ["is_crawler", "is_proxy", "is_vpn", "is_tor", "is_abuser"] if security_flags.get(key, False))
     final_score = base_score + risk_count * 0.15
     if security_flags.get("is_bogon", False):
         final_score += 1.0
-
     percentage = final_score * 100
-    if percentage >= 100:
-        return "极度危险"
-    elif percentage >= 20:
-        return "高风险"
-    elif percentage >= 5:
-        return "轻微风险"
-    elif percentage >= 0.25:
-        return "纯净"
-    else:
-        return "极度纯净"
+    if percentage >= 100: return "极度危险"
+    elif percentage >= 20: return "高风险"
+    elif percentage >= 5: return "轻微风险"
+    elif percentage >= 0.25: return "纯净"
+    else: return "极度纯净"
 
-# ==================== 自适应多数据源解析引擎 ====================
+async def get_ip_risk_level_async(session, ip):
+    if not IPAPI_IS_KEY:
+        return "未知"
+    url = f"https://api.ipapi.is/?q={ip}&key={IPAPI_IS_KEY}"
+    try:
+        async with session.get(
+            url,
+            timeout=aiohttp.ClientTimeout(
+                total=None,
+                connect=IP_RISK_TIMEOUT,
+                sock_connect=IP_RISK_TIMEOUT,
+                sock_read=IP_RISK_TIMEOUT,
+            ),
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json(content_type=None)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return "未知"
+    if not isinstance(data, dict) or "is_proxy" not in data:
+        return "未知"
+    try:
+        return _compute_risk_level(data)
+    except Exception:
+        return "未知"
+
+async def _batch_get_ip_risk_levels_async(ips, workers):
+    results = {}
+    total = len(ips)
+    completed = 0
+    last_print = time.time()
+    it = iter(ips)
+    async with aiohttp.ClientSession(
+        trust_env=(not FORCE_DIRECT),
+        connector=aiohttp.TCPConnector(ssl=False, limit=workers),
+        headers={"User-Agent": USER_AGENT},
+    ) as session:
+        async def worker():
+            nonlocal completed, last_print
+            while True:
+                try:
+                    ip = next(it)
+                except StopIteration:
+                    return
+                try:
+                    level = await get_ip_risk_level_async(session, ip)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    level = "未知"
+                results[ip] = level
+                completed += 1
+                now = time.time()
+                is_last = (completed == total)
+                if is_last or now - last_print >= PROGRESS_PRINT_INTERVAL:
+                    log("进度", f"IP 风险查询 {completed}/{total} ({(completed/total)*100:.1f}%)", end="\n" if is_last else "")
+                    last_print = now
+        worker_tasks = [asyncio.ensure_future(worker()) for _ in range(min(workers, total))]
+        await asyncio.gather(*worker_tasks)
+    return results
+
 def extract_country_code(label):
-    """从任意标签中提取标准两位国家代码（支持两位代码、三位代码映射、中文名、emoji国旗、混合无关文字）"""
     label = label.strip()
     if not label:
         return None
-
     tokens = re.split(r'[\s,;|/]+', label)
-
-    # 1. 检查两位/三位代码
     for token in tokens:
         token_cleaned = re.sub(r'^[\d\s\-_.|#]+', '', token.strip())
         m3 = re.match(r'^([A-Z]{3})(?![A-Za-z])', token_cleaned)
@@ -590,8 +640,6 @@ def extract_country_code(label):
         m2 = re.match(r'^([A-Z]{2})(?![A-Za-z])', token_cleaned)
         if m2 and m2.group(1) in CODE_SET:
             return m2.group(1)
-
-    # 2. 中文子串提取（改进）
     for token in tokens:
         token_cleaned = re.sub(r'^[\d\s\-_.|#]+', '', token)
         cn_matches = re.findall(r'[\u4e00-\u9fff（）()]+', token_cleaned)
@@ -599,17 +647,13 @@ def extract_country_code(label):
             code = CN_TO_CODE.get(cn)
             if code:
                 return code
-
-    # 3. 国旗 emoji
     emoji_chars = [c for c in label if '\U0001F1E6' <= c <= '\U0001F1FF']
     if len(emoji_chars) >= 2 and len(emoji_chars) % 2 == 0:
         first = ord(emoji_chars[0]) - 0x1F1E6
         second = ord(emoji_chars[1]) - 0x1F1E6
         if 0 <= first <= 25 and 0 <= second <= 25:
             return chr(first + ord('A')) + chr(second + ord('A'))
-
     return None
-
 
 def _parse_json_nodes(data):
     nodes = []
@@ -625,69 +669,85 @@ def _parse_json_nodes(data):
         port = data.get('port')
         code = data.get('country') or data.get('cc')
         if ip and port and code:
-            nodes.append(f"{ip}:{port}#{code.upper()}")
+            code_str = str(code).strip()
+            normalized = extract_country_code(code_str) or code_str.upper()
+            nodes.append(f"{ip}:{port}#{normalized}")
     elif isinstance(data, str):
         nodes.extend(_parse_text_nodes(data))
     return nodes
 
-
-def _query_country(ip, port):
-    try:
-        resp = requests.get(
-            AVAILABILITY_CHECK_API,
-            params={"proxyip": f"{ip}:{port}"},
-            timeout=(AVAILABILITY_CONNECT_TIMEOUT, AVAILABILITY_TIMEOUT)
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            country = data.get("probe_results", {}).get("ipv4", {}).get("exit", {}).get("country", "")
-            if country and len(country) == 2:
-                return country.upper()
-    except Exception:
-        pass
-    return None
-
-
-def _resolve_countries_batch(ipports):
+async def _resolve_countries_batch_async(ipports):
     results = {}
     total = len(ipports)
     completed = 0
     last_print = time.time()
-
-    def worker(ipport):
-        ip, port = ipport.rsplit(':', 1)
-        return ipport, _query_country(ip, port)
-
-    with ThreadPoolExecutor(max_workers=FALLBACK_WORKERS) as executor:
-        futures = {executor.submit(worker, ipp): ipp for ipp in ipports}
-        for future in as_completed(futures):
-            try:
-                ipport, code = future.result()
-                results[ipport] = code
-            except Exception:
-                results[futures[future]] = None
-            completed += 1
-            now = time.time()
-            if now - last_print >= PROGRESS_PRINT_INTERVAL or completed == total:
-                print(f"\r[备用API查询] 进度：{completed}/{total} ({(completed/total)*100:.1f}%)", end="", flush=True)
-                last_print = now
-
-    if total > 0:
-        print()
+    it = iter(ipports)
+    async def worker():
+        nonlocal completed, last_print
+        resolver = MutablePinnedResolver()
+        connector = aiohttp.TCPConnector(
+            resolver=resolver, ssl=False,
+            force_close=True, use_dns_cache=False,
+        )
+        session = aiohttp.ClientSession(
+            connector=connector, trust_env=False,
+            headers={"User-Agent": USER_AGENT},
+        )
+        try:
+            while True:
+                try:
+                    ipport = next(it)
+                except StopIteration:
+                    return
+                try:
+                    ip, port = ipport.rsplit(':', 1)
+                    resolver.set_target(ip, int(port))
+                    async with session.get(
+                        f"https://{PROBE_HOST}{PROBE_PATH}",
+                        timeout=aiohttp.ClientTimeout(
+                            total=None,
+                            connect=AVAILABILITY_CONNECT_TIMEOUT,
+                            sock_connect=AVAILABILITY_CONNECT_TIMEOUT,
+                            sock_read=AVAILABILITY_TIMEOUT,
+                        ),
+                        allow_redirects=False,
+                    ) as r:
+                        if r.status == 200:
+                            text = await r.text()
+                            trace = _parse_trace_text(text)
+                            loc = trace.get("loc", "")
+                            if loc and len(loc) == 2:
+                                results[ipport] = loc.upper()
+                            else:
+                                results[ipport] = None
+                        else:
+                            results[ipport] = None
+                except Exception:
+                    results[ipport] = None
+                completed += 1
+                now = time.time()
+                is_last = (completed == total)
+                if is_last or now - last_print >= PROGRESS_PRINT_INTERVAL:
+                    log("进度", f"反代验证查询 {completed}/{total} ({(completed/total)*100:.1f}%)", end="\n" if is_last else "")
+                    last_print = now
+        finally:
+            await session.close()
+    workers = [asyncio.ensure_future(worker()) for _ in range(min(FALLBACK_WORKERS, total))]
+    await asyncio.gather(*workers)
     return results
 
+def _resolve_countries_batch(ipports):
+    return _run_async(_resolve_countries_batch_async(ipports))
 
 def _parse_text_nodes(text):
     nodes = []
     pending = []
-
     tokens = text.split()
     for token in tokens:
         pure_match = re.match(r'^(\d+\.\d+\.\d+\.\d+:\d+)$', token)
         if pure_match:
             pending.append(pure_match.group(1))
             continue
-
         if '#' not in token:
             continue
         try:
@@ -696,92 +756,83 @@ def _parse_text_nodes(text):
             continue
         ipport = ipport.strip()
         label = label.strip()
-
         if ipport.startswith('['):
             continue
         if not re.match(r'^\d+\.\d+\.\d+\.\d+:\d+$', ipport):
             continue
-
         code = extract_country_code(label)
         if code:
             nodes.append(f"{ipport}#{code}")
         else:
             pending.append(ipport)
-
     if pending:
-        print(f"{len(pending)} 个节点未能识别或缺少国家，通过可用性检测 API 查询国家...")
+        log("信息", f"{len(pending)} 个节点缺少国家，反代验证查询中")
         resolved = _resolve_countries_batch(pending)
         for ipport, code in resolved.items():
             if code:
                 nodes.append(f"{ipport}#{code}")
-
     return nodes
-
 
 def parse_adaptive(text):
     text = text.strip()
     if not text:
         return []
-
     if text.startswith('{') or text.startswith('['):
         try:
             data = json.loads(text)
             return _parse_json_nodes(data)
         except (json.JSONDecodeError, Exception):
             pass
-
     return _parse_text_nodes(text)
-
 
 def fetch_additional_source(url):
     if not url:
         return []
-
     for attempt in range(1, FETCH_MAX_RETRIES + 1):
         try:
-            print(f"正在请求数据源 {url} (尝试 {attempt}/{FETCH_MAX_RETRIES}) ...")
-            headers = {"Accept-Encoding": "gzip, deflate, br, zstd"}
+            log("信息", f"拉取数据源 第 {attempt}/{FETCH_MAX_RETRIES} 次（{url}）")
+            headers = {"Accept-Encoding": "gzip, deflate, br", "User-Agent": USER_AGENT}
             resp = requests.get(url, timeout=(FETCH_CONNECT_TIMEOUT, FETCH_TIMEOUT), headers=headers)
             resp.raise_for_status()
             nodes = parse_adaptive(resp.text)
-            print(f"从 {url} 解析出 {len(nodes)} 个节点。")
+            log("信息", f"数据源解析完成（{len(nodes)} 节点，{url}）")
             return nodes
         except Exception as e:
-            print(f"请求或解析失败 ({url}): {e}")
+            log("错误", f"数据源请求失败（{url}）: {e}")
             if attempt < FETCH_MAX_RETRIES:
-                print(f"等待 {FETCH_RETRY_DELAY} 秒后重试...")
+                log("警告", f"等待 {FETCH_RETRY_DELAY}s 重试")
                 time.sleep(FETCH_RETRY_DELAY)
             else:
-                print(f"已尝试 {FETCH_MAX_RETRIES} 次，放弃该数据源。")
+                log("错误", f"已尝试 {FETCH_MAX_RETRIES} 次，放弃 {url}")
                 return []
 
-# =========================== IP 地区校准模块 ===========================
 class IpInfoAsync:
     def __init__(self, token_list, concurrency, min_interval, trust_env, failure_threshold):
         self.token_list = token_list
         self.n_tokens = len(token_list)
         self.current_token_index = 0
         self.token_lock = asyncio.Lock()
+        self.concurrency = concurrency
         self.semaphore = asyncio.Semaphore(concurrency)
         self.min_interval = min_interval
         self.session = None
         self.trust_env = trust_env
-        self.failure_threshold = max(2, failure_threshold)   # 强制 ≥2
+        self.failure_threshold = max(2, failure_threshold)
         self.token_failures = [0] * self.n_tokens
         self.cooldown_until = [0.0] * self.n_tokens
         self.last_request_time = [0.0] * self.n_tokens
         self.rate_locks = [asyncio.Lock() for _ in range(self.n_tokens)]
-
     async def __aenter__(self):
-        self.session = aiohttp.ClientSession(trust_env=self.trust_env)
+        self.session = aiohttp.ClientSession(
+            trust_env=self.trust_env,
+            connector=aiohttp.TCPConnector(ssl=False, limit=self.concurrency),
+            headers={"User-Agent": USER_AGENT},
+        )
         return self
-
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self.session:
             await self.session.close()
-
     async def _acquire_token(self):
-        """环形轮询：跳过已超阈值/冷却中的，全部不可用时选最不坏的"""
         async with self.token_lock:
             now = asyncio.get_event_loop().time()
             n = self.n_tokens
@@ -791,11 +842,9 @@ class IpInfoAsync:
                 if (self.token_failures[idx] < self.failure_threshold
                         and self.cooldown_until[idx] <= now):
                     return idx
-            # 全部不可用 → 选失败最少的硬上，不重置计数
             idx = min(range(n), key=lambda i: self.token_failures[i])
             self.current_token_index = idx
             return idx
-
     async def _rate_limit(self, idx):
         async with self.rate_locks[idx]:
             now = asyncio.get_event_loop().time()
@@ -803,28 +852,21 @@ class IpInfoAsync:
             if wait > 0:
                 await asyncio.sleep(wait)
             self.last_request_time[idx] = asyncio.get_event_loop().time()
-
     async def get_ip_details(self, ip_address):
         max_attempts = max(3, min(self.n_tokens, 10))
         for _ in range(max_attempts):
             idx = await self._acquire_token()
             token = self.token_list[idx]
             url = (f"https://ipinfo.io/{ip_address}/json?token={token}"
-                   if ip_address else
-                   f"https://ipinfo.io/json?token={token}")
-
+                   if ip_address else f"https://ipinfo.io/json?token={token}")
             await self._rate_limit(idx)
             async with self.semaphore:
                 try:
-                    async with self.session.get(
-                        url, timeout=aiohttp.ClientTimeout(total=5)
-                    ) as resp:
+                    async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=IP_CALIBRATION_REQUEST_TIMEOUT)) as resp:
                         if resp.status == 429:
-                            # 限流：短冷却，不计 token 死亡
                             self.cooldown_until[idx] = asyncio.get_event_loop().time() + 1.0
                             continue
                         if resp.status in (401, 403):
-                            # 真·token 失效
                             self.token_failures[idx] += 1
                             continue
                         resp.raise_for_status()
@@ -841,7 +883,6 @@ class IpInfoAsync:
                             "ISP": data.get("org", "").split(" ", 1)[-1] if " " in data.get("org", "") else data.get("org", "Unknown"),
                         }
                 except (asyncio.TimeoutError, aiohttp.ClientError):
-                    # 网络抖动：短冷却，不计 token 死亡
                     self.cooldown_until[idx] = asyncio.get_event_loop().time() + 0.3
                     continue
         return None
@@ -865,17 +906,11 @@ def load_ipinfo_cache(cache_file):
             cache[ipport.strip()] = tag.strip()
     return cache
 
-def save_ipinfo_cache(cache_file, new_records):
-    with open(cache_file, "a", encoding="utf-8") as f:
-        for ipport, tag in new_records:
-            f.write(f"{ipport}#{tag}\n")
-
 def sort_cache_file(cache_file):
     if not os.path.exists(cache_file):
         return
     with open(cache_file, "r", encoding="utf-8") as f:
         lines = f.readlines()
-
     parsed = []
     for line in lines:
         line = line.strip()
@@ -888,139 +923,140 @@ def sort_cache_file(cache_file):
         except ValueError:
             continue
         parsed.append((ip_obj, line))
-
     parsed.sort(key=lambda x: x[0])
-
     with open(cache_file, "w", encoding="utf-8") as f:
         for _, line in parsed:
             f.write(line + "\n")
 
 async def validate_tokens(token_list, concurrency, min_interval, trust_env):
     valid = []
-    sem = asyncio.Semaphore(concurrency)
-    async with aiohttp.ClientSession(trust_env=trust_env) as session:
-        async def check(token):
-            url = f"https://ipinfo.io/json?token={token}"
-            try:
-                async with sem:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                        if resp.status != 200:
-                            return token, False
-                        data = await resp.json()
-                        return token, bool(data.get("country"))
-            except Exception:
-                return token, False
-
-        tasks = [asyncio.ensure_future(check(t)) for t in token_list]
-        total = len(tasks)
-        completed = 0
-        for coro in asyncio.as_completed(tasks):
-            token, ok = await coro
-            if ok:
-                valid.append(token)
-            completed += 1
-            print(f"\rToken 校验进度：{completed}/{total}", end="", flush=True)
-        print()
+    total = len(token_list)
+    completed = 0
+    last_print = time.time()
+    it = iter(token_list)
+    async with aiohttp.ClientSession(
+        trust_env=trust_env,
+        connector=aiohttp.TCPConnector(ssl=False, limit=concurrency),
+        headers={"User-Agent": USER_AGENT},
+    ) as session:
+        async def worker():
+            nonlocal completed, last_print
+            while True:
+                try:
+                    token = next(it)
+                except StopIteration:
+                    return
+                url = f"https://ipinfo.io/json?token={token}"
+                ok = False
+                try:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=IP_CALIBRATION_REQUEST_TIMEOUT)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            ok = bool(data.get("country"))
+                except Exception:
+                    ok = False
+                if ok:
+                    valid.append(token)
+                completed += 1
+                now = time.time()
+                is_last = (completed == total)
+                if is_last or now - last_print >= PROGRESS_PRINT_INTERVAL:
+                    log("进度", f"Token 校验 {completed}/{total}", end="\n" if is_last else "")
+                    last_print = now
+        workers = [asyncio.ensure_future(worker()) for _ in range(min(concurrency, total))]
+        await asyncio.gather(*workers)
     return valid
 
-async def query_new_ips(new_ips, token_list, concurrency, min_interval, trust_env,
-                        ipport_map=None, cache_file=None):
+async def query_new_ips(new_ips, token_list, concurrency, min_interval, trust_env, ipport_map=None, cache_file=None):
     result = {}
     if not new_ips or not token_list:
         return result
-
-    print(f"需要查询 {len(new_ips)} 个新 IP...")
+    log("信息", f"地区校准查询 {len(new_ips)} 个新 IP")
     async with IpInfoAsync(token_list, concurrency, min_interval, trust_env, TOKEN_FAILURE_THRESHOLD) as handler:
-        tasks = []
-        for ip in new_ips:
-            task = asyncio.ensure_future(handler.get_ip_details(ip))
-            task.my_ip = ip
-            tasks.append(task)
-        total = len(tasks)
+        total = len(new_ips)
         completed = 0
         failed = 0
-
+        last_print = time.time()
         f = None
         if cache_file:
             f = open(cache_file, "a", encoding="utf-8")
-
+        it = iter(new_ips)
+        async def worker():
+            nonlocal completed, failed, last_print
+            while True:
+                try:
+                    ip = next(it)
+                except StopIteration:
+                    return
+                try:
+                    info = await handler.get_ip_details(ip)
+                except Exception:
+                    info = None
+                completed += 1
+                if info and info.get("CountryCode") != "Unknown":
+                    tag_parts = [info["CountryCode"]]
+                    if info.get("Region") and info["Region"] != "Unknown":
+                        tag_parts.append(info["Region"])
+                    if info.get("City") and info["City"] != "Unknown":
+                        tag_parts.append(info["City"])
+                    if info.get("ASN") and info["ASN"] != "Unknown":
+                        tag_parts.append(info["ASN"])
+                    if info.get("ISP") and info["ISP"] != "Unknown":
+                        tag_parts.append(info["ISP"])
+                    tag = " ".join(tag_parts)
+                    result[ip] = tag
+                    if f and ipport_map and ip in ipport_map:
+                        for ipport in ipport_map[ip]:
+                            f.write(f"{ipport}#{tag}\n")
+                        f.flush()
+                else:
+                    failed += 1
+                now = time.time()
+                is_last = (completed == total)
+                if is_last or now - last_print >= PROGRESS_PRINT_INTERVAL:
+                    log("进度", f"地区校准 {completed}/{total}", end="\n" if is_last else "")
+                    last_print = now
         try:
-            pending = set(tasks)
-            while pending:
-                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    ip = task.my_ip
-                    try:
-                        info = task.result()
-                    except Exception:
-                        info = None
-                    completed += 1
-                    if info and info.get("CountryCode") != "Unknown":
-                        tag_parts = [info["CountryCode"]]
-                        if info.get("Region") and info["Region"] != "Unknown":
-                            tag_parts.append(info["Region"])
-                        if info.get("City") and info["City"] != "Unknown":
-                            tag_parts.append(info["City"])
-                        if info.get("ASN") and info["ASN"] != "Unknown":
-                            tag_parts.append(info["ASN"])
-                        if info.get("ISP") and info["ISP"] != "Unknown":
-                            tag_parts.append(info["ISP"])
-                        tag = " ".join(tag_parts)
-                        result[ip] = tag
-                        if f and ipport_map and ip in ipport_map:
-                            for ipport in ipport_map[ip]:
-                                f.write(f"{ipport}#{tag}\n")
-                                f.flush()
-                    else:
-                        failed += 1
-                    print(f"\r[{completed}/{total}] 地区校准...", end="", flush=True)
+            workers = [asyncio.ensure_future(worker()) for _ in range(min(concurrency, total))]
+            await asyncio.gather(*workers)
         finally:
             if f:
                 f.close()
-    print()
     if total > 0 and failed == total:
+        log("警告", "所有 IP 地区校准失败，可能 token 已失效")
         send_wxpusher_notification("IP地区校准：所有IP查询均失败，可能所有token均已失效。", "IP校准全失败")
-        print("警告：所有 IP 地区校准失败，可能所有 token 已失效。")
     return result
 
 def calibrate_regions(nodes, token_file, cache_file):
     if not IP_CALIBRATION_ENABLED:
-        print("IP 地区校准已禁用，跳过。")
+        log("信息", "IP 地区校准已禁用")
         return
-
-    # ★ 先应用缓存
     cache = load_ipinfo_cache(cache_file)
     for i, node in enumerate(nodes):
         ipport = node.split('#')[0]
         tag = cache.get(ipport)
         if tag:
             nodes[i] = f"{ipport}#{tag.split()[0]}"
-
     token_list = load_tokens(token_file)
     if not token_list:
-        print("valid_tokens.txt 为空，IP 地区校准跳过。")
+        log("警告", "valid_tokens.txt 为空，跳过校准")
         return
-
     trust_env = not FORCE_DIRECT
-
-    print("正在进行 token 有效性校验...")
-    valid_tokens = asyncio.run(validate_tokens(token_list, IP_CALIBRATION_CONCURRENCY, IP_CALIBRATION_MIN_INTERVAL, trust_env))
+    valid_tokens = _run_async(validate_tokens(token_list, IP_CALIBRATION_CONCURRENCY, IP_CALIBRATION_MIN_INTERVAL, trust_env))
     if not valid_tokens:
-        print("所有 token 均已失效，地区校准跳过。")
+        log("错误", "所有 token 已失效，跳过校准")
         send_wxpusher_notification("IP地区校准：所有token均已失效，本次校准跳过。", "IP校准 Token 耗尽")
         return
-    print(f"有效 token 数量: {len(valid_tokens)}")
-
+    log("信息", f"有效 token {len(valid_tokens)} 个")
     ipport_set = set()
     for node in nodes:
         ipport = node.split('#')[0]
         ipport_set.add(ipport)
-
     cached_ipports = set(cache.keys())
     new_ipports = ipport_set - cached_ipports
-
+    has_new_ipports = bool(new_ipports)
     if not new_ipports:
-        print("所有 IP 已在缓存中，无需查询。")
+        log("信息", "所有 IP 已在缓存中")
     else:
         new_ips_set = set()
         ip_to_ipports = defaultdict(list)
@@ -1028,42 +1064,38 @@ def calibrate_regions(nodes, token_file, cache_file):
             ip = ipport.split(':')[0]
             new_ips_set.add(ip)
             ip_to_ipports[ip].append(ipport)
-
-        print(f"检测到 {len(new_ipports)} 个新 IP:端口，涉及 {len(new_ips_set)} 个唯一 IP，开始查询...")
-        ip_info = asyncio.run(query_new_ips(
-            list(new_ips_set),
-            valid_tokens,
-            IP_CALIBRATION_CONCURRENCY,
-            IP_CALIBRATION_MIN_INTERVAL,
-            trust_env,
-            ipport_map=ip_to_ipports,
-            cache_file=cache_file
+        log("信息", f"新 IP:端口 {len(new_ipports)} 个，唯一 IP {len(new_ips_set)} 个")
+        ip_info = _run_async(query_new_ips(
+            list(new_ips_set), valid_tokens, IP_CALIBRATION_CONCURRENCY,
+            IP_CALIBRATION_MIN_INTERVAL, trust_env,
+            ipport_map=ip_to_ipports, cache_file=cache_file
         ))
-
         for ip, tag in ip_info.items():
             for ipport in ip_to_ipports.get(ip, []):
                 cache[ipport] = tag
-
     for i, node in enumerate(nodes):
         ipport = node.split('#')[0]
         tag = cache.get(ipport)
         if tag:
             country_code = tag.split()[0]
             nodes[i] = f"{ipport}#{country_code}"
+    if has_new_ipports:
+        sort_cache_file(cache_file)
 
-    sort_cache_file(cache_file)
-
-# =========================== 核心测试、筛选、测速及更新函数 ===========================
-
-def test_tcp_latency(ip, port, timeout=TIMEOUT, probes=TCP_PROBES):
+async def test_tcp_latency_async(ip, port, timeout=TIMEOUT, probes=TCP_PROBES):
     max_latency = 0.0
     success = 0
     for _ in range(probes):
         try:
             start = time.time()
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.settimeout(timeout)
-                sock.connect((ip, int(port)))
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, int(port)), timeout=timeout
+            )
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
             latency = time.time() - start
             if latency > max_latency:
                 max_latency = latency
@@ -1074,311 +1106,321 @@ def test_tcp_latency(ip, port, timeout=TIMEOUT, probes=TCP_PROBES):
         return float("inf"), 0
     return max_latency, success
 
-def test_node(node_str):
+async def test_node_async(node_str):
     m = NODE_PATTERN.match(node_str)
     if not m:
         return None
     ip, port, country = m.groups()
-    min_lat, success = test_tcp_latency(ip, port)
+    min_lat, success = await test_tcp_latency_async(ip, port)
     if success == 0 or (success / TCP_PROBES) < MIN_SUCCESS_RATE:
         return None
     return (node_str, min_lat, country, success)
 
-def check_availability(node_str):
+async def run_tcp_tests(nodes, max_workers):
+    total = len(nodes)
+    completed = 0
+    last_print = time.time()
+    results = []
+    it = iter(nodes)
+    async def worker():
+        nonlocal completed, last_print
+        while True:
+            try:
+                node = next(it)
+            except StopIteration:
+                return
+            res = await test_node_async(node)
+            completed += 1
+            if res:
+                results.append(res)
+            now = time.time()
+            is_last = (completed == total)
+            if is_last or now - last_print >= PROGRESS_PRINT_INTERVAL:
+                log("进度", f"TCP 测试 {completed}/{total} ({(completed/total)*100:.1f}%)", end="\n" if is_last else "")
+                last_print = now
+    workers = [asyncio.ensure_future(worker()) for _ in range(min(max_workers, total))]
+    await asyncio.gather(*workers)
+    return results
+
+async def check_availability_async(node_str, local_public_ip=None):
     m = IP_PORT_PATTERN.match(node_str)
     if not m:
-        return (node_str, False, "unknown", {})
-    ip, port = m.group(1), m.group(2)
-    proxyip = f"{ip}:{port}"
-
-    best_stack = "unknown"
-    best_exit_info = {}
-    success = False
-
-    max_attempts = AVAILABILITY_INNER_RETRY_MAX + 1 if AVAILABILITY_INNER_RETRY_ENABLED else 1
+        return (node_str, False, "unknown", {}, [], set())
+    ip, port = m.group(1), int(m.group(2))
+    test_rounds = max(3, AVAILABILITY_TEST_ROUNDS)
+    total_attempts = (AVAILABILITY_INNER_RETRY_MAX + 1) if AVAILABILITY_INNER_RETRY_ENABLED else 1
     retry_delay = AVAILABILITY_INNER_RETRY_DELAY if AVAILABILITY_INNER_RETRY_ENABLED else 0
-
-    for attempt in range(max_attempts):
-        try:
-            resp = requests.get(
-                AVAILABILITY_CHECK_API,
-                params={"proxyip": proxyip},
-                timeout=(AVAILABILITY_CONNECT_TIMEOUT, AVAILABILITY_TIMEOUT)
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("success") is True:
-                    success = True
-                    best_stack = data.get("inferred_stack", "unknown")
-                    probe = data.get("probe_results", {}).get("ipv6") or data.get("probe_results", {}).get("ipv4") or {}
-                    best_exit_info = probe.get("exit", {})
-                    break
-        except Exception:
-            pass
-        if attempt < max_attempts - 1 and retry_delay > 0:
-            time.sleep(retry_delay)
-
-    return (node_str, success, best_stack, best_exit_info)
-
-def check_http_server(node_str, timeout, max_retries, retry_delay, method, connect_timeout, inner_retry_enabled):
-    m = IP_PORT_PATTERN.match(node_str)
-    if not m:
-        return (node_str, False, "parse_error", 0.0, 0.0)
-    ip, port = m.group(1), m.group(2)
-    url = f"http://{ip}:{port}/cdn-cgi/trace"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-    }
-
-    test_rounds = max(3, HTTP_JITTER_SAMPLES)
+    best_trace = None
+    families = set()
     latencies = []
-    for _ in range(test_rounds):
-        try:
-            start = time.time()
-            request_kwargs = {
-                "timeout": (connect_timeout, timeout),
-                "verify": False,
-                "allow_redirects": False,
-                "headers": headers,
-                "proxies": {"http": None, "https": None}
-            }
-
-            if method.upper() == "HEAD":
-                resp = requests.head(url, **request_kwargs)
+    ips_seen = set()
+    connector = aiohttp.TCPConnector(resolver=PinnedResolver(ip, port), ssl=False)
+    session = aiohttp.ClientSession(
+        connector=connector, trust_env=False,
+        headers={"User-Agent": USER_AGENT},
+    )
+    try:
+        for _ in range(test_rounds):
+            round_ok = False
+            for attempt in range(total_attempts):
+                r = await _local_probe_async(session, AVAILABILITY_TIMEOUT)
+                if r["status"] is None:
+                    if attempt < total_attempts - 1 and retry_delay > 0:
+                        await asyncio.sleep(retry_delay)
+                    continue
+                if r["status"] != 200:
+                    return (node_str, False, "unknown", {}, [], set())
+                server = r["headers"].get("Server", "").lower()
+                trace = r["trace"]
+                if not (server.startswith("cloudflare")
+                        and r["headers"].get("CF-RAY")
+                        and trace.get("uag") == r["ua"]
+                        and trace.get("colo")
+                        and trace.get("ip")
+                        and trace.get("visit_scheme") == "https"
+                        and trace.get("tls") != "off"
+                        and trace.get("kex") != "none"):
+                    return (node_str, False, "unknown", {}, [], set())
+                round_ok = True
+                families.add("ipv6" if ":" in trace["ip"] else "ipv4")
+                ips_seen.add(trace["ip"])
+                if best_trace is None:
+                    best_trace = trace
+                if r.get("elapsed_ms") is not None:
+                    latencies.append(r["elapsed_ms"])
+                break
+            if not round_ok:
+                return (node_str, False, "unknown", {}, [], set())
+        if best_trace and families:
+            if local_public_ip and local_public_ip in ips_seen:
+                return (node_str, False, "unknown", {}, [], set())
+            if len(families) == 2:
+                stack = "dual_stack"
             else:
-                resp = requests.get(url, **request_kwargs)
+                stack = f"{next(iter(families))}_only"
+            return (node_str, True, stack, best_trace, latencies, ips_seen)
+        return (node_str, False, "unknown", {}, [], set())
+    finally:
+        await session.close()
 
-            lat = (time.time() - start) * 1000
-            if resp.status_code != 400:
-                return (node_str, False, f"status_{resp.status_code}", 0.0, 0.0)
-            server = resp.headers.get("server", "")
-            if not server.lower().startswith("cloudflare"):
-                return (node_str, False, server, 0.0, 0.0)
-            latencies.append(lat)
-        except Exception:
-            return (node_str, False, "connection_error", 0.0, 0.0)
+async def _fetch_local_ip_from_host(ip_session, host):
+    try:
+        async with ip_session.get(
+            f"https://{host}/cdn-cgi/trace",
+            timeout=aiohttp.ClientTimeout(total=3),
+        ) as r:
+            if r.status == 200:
+                text = await r.text()
+                for line in text.splitlines():
+                    if line.startswith("ip="):
+                        return line[3:].strip()
+    except Exception:
+        pass
+    return None
 
-    if len(latencies) < test_rounds:
-        return (node_str, False, "not_enough_samples", 0.0, 0.0)
+async def _get_local_public_ip_async():
+    hosts = ["www.cf-ns.com", "www.cf-ns.net", "www.cf-ns.tech"]
+    async with aiohttp.ClientSession(
+        trust_env=False,
+        connector=aiohttp.TCPConnector(ssl=False),
+        headers={"User-Agent": USER_AGENT},
+    ) as ip_session:
+        tasks = [asyncio.ensure_future(_fetch_local_ip_from_host(ip_session, h)) for h in hosts]
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    result = task.result()
+                    if result:
+                        for p in pending:
+                            p.cancel()
+                        return result
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-    # 用平均值算抖动（真实波动）
-    mean_lat = sum(latencies) / len(latencies)
-    variance = sum((l - mean_lat) ** 2 for l in latencies) / len(latencies)
-    jitter = variance ** 0.5
-
-    # 返回给外层的延迟用最大值（最差一次）
-    avg_lat = max(latencies)
-    return (node_str, True, "cloudflare", avg_lat, jitter)
-
-def availability_filter_candidates(candidates):
+async def availability_filter_candidates_async(candidates):
     if not TEST_AVAILABILITY or not candidates:
-        return candidates, {}, {}
-
-    print(f"\n对 {len(candidates)} 个候选节点进行可用性二次筛选...")
+        return candidates, {}, {}, {}
+    local_public_ip = await _get_local_public_ip_async()
     passed = []
     ip_info = {}
-    exit_details = {}
-    completed = 0
+    avail_latency_map = {}
+    avail_jitter_map = {}
     total = len(candidates)
+    completed = 0
     last_print = time.time()
-
-    with ThreadPoolExecutor(max_workers=AVAILABILITY_WORKERS) as executor:
-        futures = {executor.submit(check_availability, node): node for node in candidates}
-        for future in as_completed(futures):
+    it = iter(candidates)
+    async def worker():
+        nonlocal completed, last_print
+        while True:
+            try:
+                node = next(it)
+            except StopIteration:
+                return
+            result = await check_availability_async(node, local_public_ip)
             completed += 1
-            node_str, ok, stack, exit_info = future.result()
+            node_str, ok, stack, _, latencies, _ = result
             if ok:
                 passed.append(node_str)
                 ip_info[node_str] = stack
-                exit_details[node_str] = exit_info
+                if latencies:
+                    avail_latency_map[node_str] = max(latencies)
+                    mean = sum(latencies) / len(latencies)
+                    variance = sum((l - mean) ** 2 for l in latencies) / len(latencies)
+                    avail_jitter_map[node_str] = variance ** 0.5
             now = time.time()
-            if now - last_print >= PROGRESS_PRINT_INTERVAL or completed == total:
-                print(f"\r[可用性检测] 进度：{completed}/{total} ({(completed/total)*100:.1f}%) 通过数量：{len(passed)}", end="", flush=True)
+            is_last = (completed == total)
+            if is_last or now - last_print >= PROGRESS_PRINT_INTERVAL:
+                log("进度", f"反代验证 {completed}/{total} ({(completed/total)*100:.1f}%)", end="\n" if is_last else "")
                 last_print = now
-    print()
-    return passed, ip_info, exit_details
+    workers = [asyncio.ensure_future(worker()) for _ in range(min(AVAILABILITY_WORKERS, total))]
+    await asyncio.gather(*workers)
+    return passed, ip_info, avail_latency_map, avail_jitter_map
 
-def availability_filter_with_retry(candidates):
+async def availability_filter_with_retry_async(candidates):
     if not TEST_AVAILABILITY or not candidates:
-        return candidates, {}, {}
-
+        return candidates, {}, {}, {}
     passed = []
     ip_info = {}
-    exit_details = {}
+    avail_latency_map = {}
+    avail_jitter_map = {}
     for attempt in range(1, AVAILABILITY_RETRY_MAX + 1):
-        print(f"\n[可用性检测] 第 {attempt} 轮检测...")
-        passed, ip_info, exit_details = availability_filter_candidates(candidates)
+        log("信息", f"反代验证 第 {attempt}/{AVAILABILITY_RETRY_MAX} 轮（{len(candidates)} 候选）")
+        passed, ip_info, avail_latency_map, avail_jitter_map = await availability_filter_candidates_async(candidates)
         if passed:
-            print(f"可用性检测通过 {len(passed)} 个节点")
-            return passed, ip_info, exit_details
+            log("信息", f"反代验证通过 {len(passed)} 个节点")
+            return passed, ip_info, avail_latency_map, avail_jitter_map
         if attempt < AVAILABILITY_RETRY_MAX:
-            print(f"本轮可用性检测通过率为 0%，等待 {AVAILABILITY_RETRY_DELAY} 秒后重试...")
-            time.sleep(AVAILABILITY_RETRY_DELAY)
-
-    print(f"可用性检测经 {AVAILABILITY_RETRY_MAX} 轮重试后仍无节点通过。")
+            log("警告", f"本轮反代验证 0 通过，等待 {AVAILABILITY_RETRY_DELAY}s 重试")
+            await asyncio.sleep(AVAILABILITY_RETRY_DELAY)
+    log("错误", f"反代验证 {AVAILABILITY_RETRY_MAX} 轮后仍 0 通过")
     send_wxpusher_notification(
-        content=f"IP 可用性检测经 {AVAILABILITY_RETRY_MAX} 轮重试后仍无节点通过，已跳过过滤，使用原候选列表继续。",
-        summary="可用性检测全部失败"
+        content=f"反代验证经 {AVAILABILITY_RETRY_MAX} 轮重试后仍无节点通过，已跳过过滤，使用原候选列表继续。",
+        summary="反代验证全部失败"
     )
-    return candidates, {}, {}
+    return candidates, {}, {}, {}
 
-def http_server_filter(candidates, config):
-    if not config.get("HTTP_TEST_ENABLED", False) or not candidates:
-        return candidates, {}, {}
-
-    timeout = HTTP_TEST_TIMEOUT
-    connect_timeout = HTTP_TEST_CONNECT_TIMEOUT
-    max_retries = HTTP_TEST_MAX_RETRIES
-    retry_delay = HTTP_TEST_RETRY_DELAY
-    inner_retry_enabled = HTTP_TEST_INNER_RETRY_ENABLED
-    workers = HTTP_TEST_WORKERS
-    method = HTTP_TEST_METHOD
-    max_rounds = HTTP_TEST_MAX_ROUNDS
-    round_delay = HTTP_TEST_ROUND_DELAY
-
-    for round_num in range(1, max_rounds + 1):
-        print(f"\n[HTTP检测] 第 {round_num} 轮检测...")
-        print(f"\n对 {len(candidates)} 个候选节点进行 HTTP 二次筛选...")
-
-        passed = []
-        http_latency_map = {}
-        http_jitter_map = {}
-        total = len(candidates)
-        completed = 0
-        last_print = time.time()
-
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            future_map = {
-                executor.submit(check_http_server, node, timeout, max_retries, retry_delay, method, connect_timeout, inner_retry_enabled): node
-                for node in candidates
-            }
-            for future in as_completed(future_map):
-                node_str, valid, server, http_lat, http_jitter = future.result()
-                completed += 1
-                if valid:
-                    passed.append(node_str)
-                    http_latency_map[node_str] = http_lat
-                    http_jitter_map[node_str] = http_jitter
-                now = time.time()
-                if now - last_print >= PROGRESS_PRINT_INTERVAL or completed == total:
-                    print(f"\r[HTTP检测] 进度：{completed}/{total} ({(completed/total)*100:.1f}%) 通过数量：{len(passed)}", end="", flush=True)
-                    last_print = now
-
-        print()
-        if passed:
-            print(f"HTTP检测通过 {len(passed)} 个节点")
-            return passed, http_latency_map, http_jitter_map
-        elif round_num < max_rounds:
-            print(f"本轮 HTTP 检测通过率为 0%，等待 {round_delay} 秒后重试...")
-            time.sleep(round_delay)
-
-    send_wxpusher_notification(
-        content=f"HTTP检测经 {max_rounds} 轮重试后仍无节点通过，已降级使用过滤前列表。",
-        summary="HTTP检测全部失败"
-    )
-    print(f"HTTP检测经 {max_rounds} 轮重试后仍无节点通过，降级使用过滤前候选列表。")
-    return candidates, {}, {}
-
-def measure_bandwidth_curl(node_str):
+async def measure_bandwidth_curl_async(node_str):
     m = IP_PORT_PATTERN.match(node_str)
     if not m:
         return (node_str, 0)
     ip, port = m.group(1), m.group(2)
     port_int = int(port)
-
-    # ---------- 端口与协议的映射 ----------
     HTTP_PORTS = {80, 8080, 8880, 2052, 2082, 2086, 2095}
     HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
-
     if port_int in HTTP_PORTS:
         scheme = "http"
-        insecure_flag = []          # HTTP 不需要 --insecure
+        insecure_flag = []
     elif port_int in HTTPS_PORTS:
         scheme = "https"
         insecure_flag = ["--insecure"]
     else:
-        # 未知端口，默认尝试 https（保险）
         scheme = "https"
         insecure_flag = ["--insecure"]
-    # ---------------------------------------
-
     null_device = "NUL" if sys.platform == "win32" else "/dev/null"
     expected_size = BANDWIDTH_SIZE_MB * 1024 * 1024
-
-    # 用模板生成最终 URL，替换 {scheme}、{port}、{bytes}
-    url = BANDWIDTH_URL_TEMPLATE.format(
-        scheme=scheme,
-        port=port,
-        bytes=int(BANDWIDTH_SIZE_MB * 1024 * 1024)
-    )
-
+    url = BANDWIDTH_URL_TEMPLATE.format(scheme=scheme, port=port, bytes=int(BANDWIDTH_SIZE_MB * 1024 * 1024))
+    _bw_host = urlparse(url).hostname
+    if not _bw_host:
+        _bw_host = "speed.cloudflare.com"
+        url = f"{scheme}://speed.cloudflare.com:{port}/__down?bytes={int(BANDWIDTH_SIZE_MB * 1024 * 1024)}"
     curl_cmd = [
         "curl", "-s", "-o", null_device,
         "-w", "%{size_download} %{time_starttransfer} %{time_total}",
-        "-L",
-        "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-        "--http2",
-        "--noproxy", "*",
-        "--resolve", f"speed.cloudflare.com:{port}:{ip}",
+        "-L", "-H", f"User-Agent: {USER_AGENT}",
+        "-H", "Accept: */*", "-H", "Accept-Language: zh-CN,zh;q=0.9",
+        "-H", "Accept-Encoding: identity", "--http2", "--noproxy", "*",
+        "--resolve", f"{_bw_host}:{port}:{ip}",
         "--connect-timeout", str(BANDWIDTH_CONNECT_TIMEOUT),
         "--max-time", str(BANDWIDTH_TIMEOUT),
-    ] + insecure_flag + [url]   # 动态添加 --insecure（如果是 https）
-
+    ] + insecure_flag + [url]
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
-        result = subprocess.run(curl_cmd, capture_output=True, text=True,
-                                timeout=BANDWIDTH_TIMEOUT + BANDWIDTH_PROCESS_BUFFER)
-        if result.returncode == 0 and result.stdout.strip():
-            parts = result.stdout.strip().split()
-            if len(parts) >= 3:
-                size_bytes = float(parts[0])
-                if size_bytes < expected_size:
-                    return (node_str, 0)
-                time_total = float(parts[2])
-                if time_total > 0:
-                    speed_mbps = (size_bytes * 8) / (time_total * 1000 * 1000)
-                    return (node_str, speed_mbps)
+        process = await asyncio.create_subprocess_exec(
+            *curl_cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=creationflags,
+        )
+        communicate_task = asyncio.create_task(process.communicate())
+        try:
+            stdout_bytes, _ = await asyncio.wait_for(
+                asyncio.shield(communicate_task),
+                timeout=BANDWIDTH_TIMEOUT + BANDWIDTH_PROCESS_BUFFER,
+            )
+        except asyncio.TimeoutError:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await communicate_task
+            except Exception:
+                pass
+            return (node_str, 0)
+        if process.returncode == 0 and stdout_bytes:
+            stdout = stdout_bytes.decode("utf-8", errors="ignore").strip()
+            if stdout:
+                parts = stdout.split()
+                if len(parts) >= 3:
+                    size_bytes = float(parts[0])
+                    if size_bytes < expected_size:
+                        return (node_str, 0)
+                    time_total = float(parts[2])
+                    if time_total > 0:
+                        speed_mbps = (size_bytes * 8) / (time_total * 1000 * 1000)
+                        return (node_str, speed_mbps)
     except Exception:
         pass
     return (node_str, 0)
 
-def bandwidth_filter(candidates):
+async def bandwidth_filter_async(candidates):
     if not candidates:
         return []
-
     if not shutil.which("curl"):
-        print("未检测到 curl 命令，带宽测速将跳过。")
+        log("错误", "未检测到 curl，跳过带宽测速")
         return []
-
-    print(f"\n开始带宽测速（对前 {len(candidates)} 个节点，并发 {BANDWIDTH_WORKERS}，超时 {BANDWIDTH_TIMEOUT}s）...")
     results = []
-    completed = 0
     total = len(candidates)
+    completed = 0
     last_print = time.time()
-
-    with ThreadPoolExecutor(max_workers=BANDWIDTH_WORKERS) as executor:
-        futures = {executor.submit(measure_bandwidth_curl, node): node for node in candidates}
-        for future in as_completed(futures):
+    it = iter(candidates)
+    async def worker():
+        nonlocal completed, last_print
+        while True:
+            try:
+                node = next(it)
+            except StopIteration:
+                return
+            node_str, speed = await measure_bandwidth_curl_async(node)
             completed += 1
-            node, speed = future.result()
             if speed > 0:
-                results.append((node, speed))
+                results.append((node_str, speed))
             now = time.time()
-            if now - last_print >= PROGRESS_PRINT_INTERVAL or completed == total:
-                print(f"\r[带宽测速] 进度：{completed}/{total} ({(completed/total)*100:.1f}%)", end="", flush=True)
+            is_last = (completed == total)
+            if is_last or now - last_print >= PROGRESS_PRINT_INTERVAL:
+                log("进度", f"带宽测速 {completed}/{total} ({(completed/total)*100:.1f}%)", end="\n" if is_last else "")
                 last_print = now
-
-    print()
+            if BANDWIDTH_NODE_INTERVAL > 0 and not is_last:
+                await asyncio.sleep(BANDWIDTH_NODE_INTERVAL)
+    workers = [asyncio.ensure_future(worker()) for _ in range(min(BANDWIDTH_WORKERS, total))]
+    await asyncio.gather(*workers)
     results.sort(key=lambda x: x[1], reverse=True)
     return results
 
-def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, target_count=None, latency_map=None, http_latency_map=None, http_jitter_map=None):
+def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, target_count=None,
+                                latency_map=None, http_latency_map=None, http_jitter_map=None,
+                                final_nodes=None):
     if not CF_ENABLED:
-        print("Cloudflare DNS 批量更新未启用。")
+        log("信息", "DNS 更新未启用")
         return
-
     if target_count is None:
         target_count = DNS_UPDATE_TARGET_COUNT
-
     dns_content_list = []
     dns_node_list = []
     filtered_by_port = 0
@@ -1387,36 +1429,25 @@ def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, tar
     filtered_by_risk = 0
     risk_fallback_ip_list = []
     risk_fallback_node_list = []
-
     record_type = DNS_RECORD_TYPE.upper()
     if record_type not in ("A", "TXT"):
-        print(f"不支持的 DNS_RECORD_TYPE: {record_type}，已跳过 DNS 更新。")
+        log("错误", f"不支持 DNS_RECORD_TYPE: {record_type}，跳过")
         return
-
     risk_map = {}
     if DNS_IP_RISK_FILTER_ENABLED and full_bw_results:
         ip_set = set()
         for node_str, _ in full_bw_results:
-            if ':' in node_str:
-                ip_set.add(node_str.split(':')[0])
+            node_ip = node_str.split(':')[0]
+            if node_ip:
+                ip_set.add(node_ip)
         if ip_set:
-            workers = min(FALLBACK_WORKERS, len(ip_set))
-            print(f"正在并发查询 {len(ip_set)} 个 IP 的风险等级（并发 {workers}）...")
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                futures = {ex.submit(get_ip_risk_level, ip): ip for ip in ip_set}
-                for future in as_completed(futures):
-                    ip = futures[future]
-                    try:
-                        risk_map[ip] = future.result()
-                    except Exception:
-                        risk_map[ip] = "未知"
-            print("风险等级查询完成。")
-
-    if full_bw_results and ip_info:
+            workers = min(IP_RISK_WORKERS, len(ip_set))
+            log("信息", f"IP 风险查询（{len(ip_set)} 个节点 IP，并发 {workers}）")
+            risk_map = _run_async(_batch_get_ip_risk_levels_async(list(ip_set), workers))
+    if full_bw_results:
         blocked_set = set()
         if FILTER_BLOCKED_COUNTRIES_ENABLED:
             blocked_set = {c.upper() for c in BLOCKED_COUNTRIES}
-
         for node_str, speed in full_bw_results:
             if ':' not in node_str:
                 continue
@@ -1425,43 +1456,34 @@ def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, tar
                 continue
             pure_ip = parts[0]
             port = parts[1].split('#')[0]
-
             if record_type == "A" and port != '443':
                 filtered_by_port += 1
                 continue
-
             if FILTER_IPV6_AVAILABILITY:
-                stack = ip_info.get(node_str, "unknown")
+                stack = (ip_info or {}).get(node_str, "unknown")
                 if stack == "ipv6_only":
                     filtered_by_ipv6 += 1
                     continue
-
             if blocked_set and '#' in node_str:
                 country = node_str.split('#')[-1].split()[0].upper()
                 if country in blocked_set:
                     filtered_by_country += 1
                     continue
-
             if DNS_IP_RISK_FILTER_ENABLED:
                 risk_fallback_ip_list.append(pure_ip)
                 risk_fallback_node_list.append(node_str)
-
-            if DNS_IP_RISK_FILTER_ENABLED:
-                risk_level = risk_map.get(pure_ip, "未知")
+                node_risk = risk_map.get(pure_ip, "未知")
                 max_level = DNS_IP_RISK_MAX_LEVEL
-                if risk_level == "未知" or RISK_LEVEL_ORDER.get(risk_level, 99) > RISK_LEVEL_ORDER.get(max_level, 2):
+                if node_risk == "未知" or RISK_LEVEL_ORDER.get(node_risk, 99) > RISK_LEVEL_ORDER.get(max_level, 2):
                     filtered_by_risk += 1
                     continue
-
             if record_type == "A":
                 dns_content_list.append(pure_ip)
             else:
                 dns_content_list.append(f"{pure_ip}:{port}")
             dns_node_list.append(node_str)
-
             if len(dns_content_list) >= target_count:
                 break
-
         if DNS_IP_RISK_FILTER_ENABLED and not dns_content_list and filtered_by_risk > 0:
             send_wxpusher_notification(
                 content="风险等级检测全部失败：所有候选节点均因风险等级过高或 API 查询失败被过滤，已回退到无风险等级过滤的候选列表。",
@@ -1480,7 +1502,6 @@ def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, tar
                     break
             dns_content_list = fallback_content
             dns_node_list = fallback_nodes
-
         filter_parts = []
         if filtered_by_port > 0:
             filter_parts.append(f"非443端口过滤({filtered_by_port}个)")
@@ -1491,23 +1512,28 @@ def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, tar
         if DNS_IP_RISK_FILTER_ENABLED and filtered_by_risk > 0:
             filter_parts.append(f"风险等级过滤({filtered_by_risk}个)")
         filter_str = " + ".join(filter_parts) if filter_parts else "无过滤"
-        print(f"从 {len(full_bw_results)} 个测速节点中筛选出 {len(dns_content_list)} 个{'IP' if record_type=='A' else 'IP:端口'} 用于 DNS 更新（{filter_str}）。")
-
+        log("信息", f"DNS 筛选：{len(full_bw_results)} → {len(dns_content_list)}（{filter_str}）")
     if not dns_content_list:
-        if ip_list:
-            print("未能从完整测速结果构建 DNS 列表，降级使用 ip.txt 中的 IP。")
+        if final_nodes:
+            log("警告", "测速结果为空，降级使用 ip.txt 节点")
+            limited = list(final_nodes[:target_count])
             if record_type == "A":
-                dns_content_list = ip_list
-                dns_node_list = ip_list
+                dns_content_list = [n.split(':')[0] for n in limited]
             else:
-                print("TXT 模式需要端口信息，但降级数据中无端口，DNS 更新跳过。")
+                dns_content_list = [n.split('#')[0] for n in limited]
+            dns_node_list = limited
+        elif ip_list:
+            log("警告", "测速结果为空，降级使用 ip.txt 中的 IP")
+            if record_type == "A":
+                dns_content_list = ip_list[:target_count]
+                dns_node_list = ip_list[:target_count]
+            else:
+                log("错误", "TXT 模式降级数据无端口，跳过 DNS")
                 return
         else:
-            msg = "没有可用的 IP 用于 DNS 更新，跳过。"
-            print(msg)
-            send_wxpusher_notification(content=msg, summary="DNS 更新跳过")
+            log("错误", "没有可用 IP，跳过 DNS 更新")
+            send_wxpusher_notification(content="没有可用的 IP 用于 DNS 更新，跳过。", summary="DNS 更新跳过")
             return
-
     seen = set()
     unique_content = []
     unique_nodes = []
@@ -1518,8 +1544,7 @@ def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, tar
             unique_nodes.append(node)
     dns_content_list = unique_content
     dns_node_list = unique_nodes
-
-    print(f"\n准备将以下 {len(dns_content_list)} 个{'IP' if record_type=='A' else 'IP:端口'} 更新到 Cloudflare DNS（记录类型 {record_type}）:")
+    log("信息", f"DNS 更新（{len(dns_content_list)} 个 {record_type}）")
     speed_map = {}
     if full_bw_results:
         speed_map = {node: speed for node, speed in full_bw_results}
@@ -1534,8 +1559,6 @@ def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, tar
             http_lat_ms = http_latency_map[node]
         if http_jitter_map and node in http_jitter_map:
             http_jitter_ms = http_jitter_map[node]
-        
-        # 让显示标签带上国家代码
         display_label = node if '#' in node else content
         line = f"{i}. {display_label} 速度 {speed:.2f} Mbps"
         if http_lat_ms is not None:
@@ -1544,16 +1567,11 @@ def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, tar
             line += f" 抖动 {http_jitter_ms:.2f} ms"
         if lat_ms != float('inf'):
             line += f" 延迟 {lat_ms:.2f} ms"
-        print(line)
-
-    headers = {
-        "Authorization": f"Bearer {CF_API_TOKEN}",
-        "Content-Type": "application/json"
-    }
-
+        log("信息", line)
+    headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json", "User-Agent": USER_AGENT}
     if record_type == "A":
         for attempt in range(1, DNS_UPDATE_MAX_RETRIES + 1):
-            print(f"\n[DNS 更新] 尝试 {attempt}/{DNS_UPDATE_MAX_RETRIES}...")
+            log("信息", f"DNS 更新 第 {attempt}/{DNS_UPDATE_MAX_RETRIES} 次")
             try:
                 list_url = f"https://api.cloudflare.com/client/v4/zones/{CF_ZONE_ID}/dns_records?type=A&name={CF_DNS_RECORD_NAME}"
                 response = requests.get(list_url, headers=headers, timeout=(CF_DNS_CONNECT_TIMEOUT, CF_DNS_READ_TIMEOUT))
@@ -1561,88 +1579,58 @@ def batch_update_cloudflare_dns(ip_list, ip_info=None, full_bw_results=None, tar
                 result = response.json()
                 if not result.get('success'):
                     raise Exception(f"查询 DNS 记录失败: {result.get('errors')}")
-
                 existing_records = result.get('result', [])
                 deletes = [{"id": rec["id"]} for rec in existing_records]
-                posts = [
-                    {
-                        "name": CF_DNS_RECORD_NAME,
-                        "type": "A",
-                        "content": ip,
-                        "ttl": CF_TTL,
-                        "proxied": CF_PROXIED
-                    }
-                    for ip in dns_content_list
-                ]
-
+                posts = [{"name": CF_DNS_RECORD_NAME, "type": "A", "content": ip, "ttl": CF_TTL, "proxied": CF_PROXIED} for ip in dns_content_list]
                 batch_url = f"https://api.cloudflare.com/client/v4/zones/{CF_ZONE_ID}/dns_records/batch"
                 payload = {"deletes": deletes, "posts": posts}
-                response = requests.post(batch_url, headers=headers, json=payload,
-                                        timeout=(CF_DNS_CONNECT_TIMEOUT, CF_DNS_READ_TIMEOUT))
+                response = requests.post(batch_url, headers=headers, json=payload, timeout=(CF_DNS_CONNECT_TIMEOUT, CF_DNS_READ_TIMEOUT))
                 response.raise_for_status()
                 result = response.json()
                 if not result.get('success'):
                     raise Exception(f"批量更新失败: {result.get('errors')}")
-
-                success_msg = f"Cloudflare DNS 批量更新成功！已将 {CF_DNS_RECORD_NAME} 指向 {len(dns_content_list)} 个 IP。"
-                print(success_msg)
+                log("信息", f"DNS 更新成功，{len(dns_content_list)} 个 IP")
                 return
-
             except Exception as e:
                 error_msg = f"[尝试 {attempt}/{DNS_UPDATE_MAX_RETRIES}] DNS 更新出错: {e}"
-                print(error_msg)
+                log("错误", error_msg)
                 if attempt < DNS_UPDATE_MAX_RETRIES:
                     time.sleep(DNS_UPDATE_RETRY_DELAY)
                 else:
-                    final_error = f"Cloudflare DNS 更新失败，已重试 {DNS_UPDATE_MAX_RETRIES} 次，错误：{e}"
-                    print(final_error)
+                    final_error = f"DNS 更新失败，已重试 {DNS_UPDATE_MAX_RETRIES} 次，错误：{e}"
+                    log("错误", final_error)
                     send_wxpusher_notification(content=final_error, summary="DNS 更新失败")
-
     else:
         for attempt in range(1, DNS_UPDATE_MAX_RETRIES + 1):
-            print(f"\n[TXT 记录更新] 尝试 {attempt}/{DNS_UPDATE_MAX_RETRIES}...")
+            log("信息", f"TXT 更新 第 {attempt}/{DNS_UPDATE_MAX_RETRIES} 次")
             try:
                 list_url = f"https://api.cloudflare.com/client/v4/zones/{CF_ZONE_ID}/dns_records?type=TXT&name={CF_DNS_RECORD_NAME}"
                 resp = requests.get(list_url, headers=headers, timeout=(CF_DNS_CONNECT_TIMEOUT, CF_DNS_READ_TIMEOUT))
                 resp.raise_for_status()
                 existing = resp.json().get('result', [])
                 deletes = [{"id": rec["id"]} for rec in existing]
-
-                posts = [
-                    {
-                        "name": CF_DNS_RECORD_NAME,
-                        "type": "TXT",
-                        "content": content,
-                        "ttl": CF_TTL
-                    }
-                    for content in dns_content_list
-                ]
-
+                posts = [{"name": CF_DNS_RECORD_NAME, "type": "TXT", "content": content, "ttl": CF_TTL} for content in dns_content_list]
                 batch_url = f"https://api.cloudflare.com/client/v4/zones/{CF_ZONE_ID}/dns_records/batch"
                 payload = {"deletes": deletes, "posts": posts}
-                batch_resp = requests.post(batch_url, headers=headers, json=payload,
-                                           timeout=(CF_DNS_CONNECT_TIMEOUT, CF_DNS_READ_TIMEOUT))
+                batch_resp = requests.post(batch_url, headers=headers, json=payload, timeout=(CF_DNS_CONNECT_TIMEOUT, CF_DNS_READ_TIMEOUT))
                 batch_resp.raise_for_status()
                 result = batch_resp.json()
                 if not result.get('success'):
                     raise Exception(f"批量更新失败: {result.get('errors')}")
-
-                print(f"Cloudflare TXT 记录批量更新成功！共 {len(dns_content_list)} 条记录，每条内容为一个 IP:端口。")
+                log("信息", f"TXT 更新成功，{len(dns_content_list)} 条记录")
                 return
-
             except Exception as e:
                 error_msg = f"[尝试 {attempt}/{DNS_UPDATE_MAX_RETRIES}] TXT 更新出错: {e}"
-                print(error_msg)
+                log("错误", error_msg)
                 if attempt < DNS_UPDATE_MAX_RETRIES:
                     time.sleep(DNS_UPDATE_RETRY_DELAY)
                 else:
-                    final_error = f"Cloudflare TXT 记录更新失败，已重试 {DNS_UPDATE_MAX_RETRIES} 次，错误：{e}"
-                    print(final_error)
+                    final_error = f"TXT 记录更新失败，已重试 {DNS_UPDATE_MAX_RETRIES} 次，错误：{e}"
+                    log("错误", final_error)
                     send_wxpusher_notification(content=final_error, summary="DNS 更新失败")
 
 def sync_to_github():
     script_dir = os.path.dirname(os.path.abspath(__file__))
-
     if sys.platform == "win32":
         script_name = "git_sync.ps1"
         interpreter = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
@@ -1651,59 +1639,47 @@ def sync_to_github():
         script_name = "git_sync.sh"
         interpreter = ["bash"]
         creationflags = 0
-
     script_path = os.path.join(script_dir, script_name)
     if not os.path.exists(script_path):
-        print(f"未找到 {script_name}，跳过 GitHub 同步。")
+        log("警告", f"未找到 {script_name}，跳过 GitHub 同步")
         return
-
     if sys.platform != "win32":
         try:
             os.chmod(script_path, 0o755)
         except Exception:
             pass
-
     for attempt in range(1, GITHUB_SYNC_MAX_RETRIES + 1):
-        print(f"\n正在同步到 GitHub (尝试 {attempt}/{GITHUB_SYNC_MAX_RETRIES})...")
+        log("信息", f"GitHub 同步 第 {attempt}/{GITHUB_SYNC_MAX_RETRIES} 次")
         try:
             cmd = interpreter + [script_path]
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=creationflags
-            )
-
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, encoding="utf-8", errors="replace",
+                           creationflags=creationflags)
             try:
                 stdout, stderr = process.communicate(timeout=GIT_SYNC_PROCESS_TIMEOUT)
                 if process.returncode == 0:
-                    print("已自动推送到 GitHub。")
+                    log("信息", "GitHub 推送成功")
                     return
                 else:
-                    print(f"推送失败 (退出码 {process.returncode})")
+                    log("错误", f"GitHub 推送失败（退出码 {process.returncode}）")
                     if stderr:
-                        print(f"错误信息: {stderr.strip()}")
+                        log("错误", f"GitHub stderr: {stderr.strip()}")
             except subprocess.TimeoutExpired:
                 process.kill()
-                print(f"推送超时（超过 {GIT_SYNC_PROCESS_TIMEOUT} 秒）")
+                process.communicate()
+                log("错误", f"GitHub 推送超时（>{GIT_SYNC_PROCESS_TIMEOUT}s）")
         except Exception as e:
-            print(f"推送过程异常: {e}")
-
+            log("错误", f"GitHub 推送异常: {e}")
         if attempt < GITHUB_SYNC_MAX_RETRIES:
             time.sleep(GITHUB_SYNC_RETRY_DELAY)
-
     send_wxpusher_notification(
         content=f"GitHub 推送失败，已重试 {GITHUB_SYNC_MAX_RETRIES} 次，请检查网络或仓库状态。",
         summary="GitHub 推送失败"
     )
-    print(f"已尝试 {GITHUB_SYNC_MAX_RETRIES} 次推送，均失败，请检查网络或 GitHub 仓库状态。")
+    log("错误", f"GitHub 推送 {GITHUB_SYNC_MAX_RETRIES} 次均失败")
 
-def write_ip_txt(final_nodes, output_file,
-                 header_enabled, header_lines,
-                 footer_enabled, footer_lines,
-                 perline_enabled, perline_text,
-                 speed_map=None, latency_map=None,
+def write_ip_txt(final_nodes, output_file, header_enabled, header_lines, footer_enabled, footer_lines,
+                 perline_enabled, perline_text, speed_map=None, latency_map=None,
                  http_latency_map=None, http_jitter_map=None):
     with open(output_file, "w", encoding="utf-8") as f:
         if header_enabled:
@@ -1726,19 +1702,47 @@ def write_ip_txt(final_nodes, output_file,
             for line in footer_lines:
                 f.write(line + "\n")
 
-def main():
-    mode_str = f"全局最优{GLOBAL_TOP_N}个" if USE_GLOBAL_MODE else f"每个国家最优{PER_COUNTRY_TOP_N}个"
-    print(f"当前模式：{mode_str}，每个节点测试 {TCP_PROBES} 次 TCP 连接")
-    print(f"最低成功率要求：{MIN_SUCCESS_RATE*100:.0f}%")
-    print(f"IP 可用性二次筛选：{'启用' if TEST_AVAILABILITY else '禁用'}（仅对候选节点）")
-    print(f"HTTP检测：{'启用' if HTTP_TEST_ENABLED else '禁用'}（仅对候选节点）")
-    print(f"IPv6 客户端 IP 过滤（仅作用于DNS更新环节）：{'启用' if FILTER_IPV6_AVAILABILITY else '禁用'}")
-    print(f"DNS黑名单过滤：{'启用' if FILTER_BLOCKED_COUNTRIES_ENABLED else '禁用'}，黑名单国家：{', '.join(BLOCKED_COUNTRIES)}")
-    print(f"IP 风险等级过滤：{'启用' if DNS_IP_RISK_FILTER_ENABLED else '禁用'}（最高允许：{DNS_IP_RISK_MAX_LEVEL}）")
-    print(f"带宽测速候选数：{BANDWIDTH_CANDIDATES}，测速文件大小：{BANDWIDTH_SIZE_MB} MB，超时：{BANDWIDTH_TIMEOUT}s")
-    if FILTER_COUNTRIES_ENABLED:
-        print(f"前置白名单过滤：启用，仅保留：{', '.join(ALLOWED_COUNTRIES)}")
+def raise_fd_limit():
+    try:
+        import resource
+    except ImportError:
+        return
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft == hard:
+            return
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except (ValueError, OSError):
+        pass
 
+def main():
+    raise_fd_limit()
+    mode_str = f"全局最优 {GLOBAL_TOP_N} 个" if USE_GLOBAL_MODE else f"每个国家最优 {PER_COUNTRY_TOP_N} 个"
+    log("信息", f"模式 {mode_str}")
+    if PRE_FILTER_PORT_ENABLED and PRE_FILTER_PORTS:
+        log("信息", f"前置端口过滤 启用（{', '.join(PRE_FILTER_PORTS)}）")
+    else:
+        log("信息", "前置端口过滤 禁用")
+    if PRE_FILTER_BLOCKED_ENABLED and PRE_FILTER_BLOCKED_COUNTRIES:
+        log("信息", f"前置黑名单 启用（{', '.join(PRE_FILTER_BLOCKED_COUNTRIES)}）")
+    else:
+        log("信息", "前置黑名单 禁用")
+    if FILTER_COUNTRIES_ENABLED and ALLOWED_COUNTRIES:
+        log("信息", f"前置白名单 启用（{', '.join(ALLOWED_COUNTRIES)}）")
+    else:
+        log("信息", "前置白名单 禁用")
+    log("信息", f"反代验证 {'启用' if TEST_AVAILABILITY else '禁用'}")
+    log("信息", f"延迟/抖动排序 {'启用' if HTTP_LATENCY_ENABLED else '禁用'}")
+    if OUTPUT_FILTER_COUNTRIES_ENABLED and OUTPUT_ALLOWED_COUNTRIES:
+        log("信息", f"输出白名单 启用（{', '.join(OUTPUT_ALLOWED_COUNTRIES)}）")
+    else:
+        log("信息", "输出白名单 禁用")
+    log("信息", f"DNS IPv6 过滤 {'启用' if FILTER_IPV6_AVAILABILITY else '禁用'}")
+    if FILTER_BLOCKED_COUNTRIES_ENABLED and BLOCKED_COUNTRIES:
+        log("信息", f"DNS 黑名单 启用（{', '.join(BLOCKED_COUNTRIES)}）")
+    else:
+        log("信息", "DNS 黑名单 禁用")
+    log("信息", f"IP 风险过滤 {'启用' if DNS_IP_RISK_FILTER_ENABLED else '禁用'}（≤{DNS_IP_RISK_MAX_LEVEL}）")
     nodes = []
     for source in ADDITIONAL_SOURCES:
         if not source.get("enabled", True):
@@ -1756,36 +1760,27 @@ def main():
                 if key not in seen:
                     seen.add(key)
                     nodes.append(n)
-    print(f"合并后总计 {len(nodes)} 个节点。")
-
+    log("信息", f"合并后总计 {len(nodes)} 个节点")
     token_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), IP_CALIBRATION_TOKEN_FILE)
     cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), IP_CALIBRATION_CACHE_FILE)
     calibrate_regions(nodes, token_file, cache_file)
-
-    if PRE_FILTER_PORT_ENABLED:
+    if PRE_FILTER_PORT_ENABLED and PRE_FILTER_PORTS:
         before = len(nodes)
         nodes = [n for n in nodes if n.split(':')[1].split('#')[0] in PRE_FILTER_PORTS]
         after = len(nodes)
-        ports_display = ', '.join(PRE_FILTER_PORTS)
-        print(f"前置端口过滤（仅保留端口 {ports_display}）：{before} -> {after} 个节点")
+        log("信息", f"前置端口过滤：{before} → {after}")
         if not nodes:
-            print("前置端口过滤后无任何节点，退出程序。")
-            sys.exit(0)
-
+            fail("前置端口过滤后 0 节点，退出")
     if PRE_FILTER_BLOCKED_ENABLED and PRE_FILTER_BLOCKED_COUNTRIES:
         before = len(nodes)
         blocked_set = set(PRE_FILTER_BLOCKED_COUNTRIES)
         nodes = [n for n in nodes if n.split('#')[-1].split()[0].upper() not in blocked_set]
         after = len(nodes)
-        print(f"前置黑名单过滤：{before} -> {after} 个节点（已屏蔽：{', '.join(sorted(blocked_set))}）")
+        log("信息", f"前置黑名单过滤：{before} → {after}")
         if not nodes:
-            print("前置黑名单过滤后无任何节点，退出程序。")
-            sys.exit(0)
-
+            fail("前置黑名单过滤后 0 节点，退出")
     if not nodes:
-        print("没有获取到任何有效节点，退出。")
-        sys.exit(1)
-
+        fail("没有有效节点，退出")
     if FILTER_COUNTRIES_ENABLED and ALLOWED_COUNTRIES:
         before = len(nodes)
         allowed_set = {c.upper() for c in ALLOWED_COUNTRIES}
@@ -1796,45 +1791,23 @@ def main():
                 filtered_nodes.append(node)
         nodes = filtered_nodes
         after = len(nodes)
-        print(f"\n国家过滤（测试前）：{before} -> {after} 个节点（允许国家：{', '.join(allowed_set)}）")
+        log("信息", f"前置白名单过滤：{before} → {after}")
         if not nodes:
-            print("过滤后无任何节点，退出程序。")
-            sys.exit(0)
-
+            fail("前置白名单过滤后 0 节点，退出")
     total = len(nodes)
-    print(f"开始 TCP 连接测试（超时 {TIMEOUT}s，并发 {MAX_WORKERS}）...")
-
-    results = []
-    completed = 0
-    last_print = time.time()
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {executor.submit(test_node, node): node for node in nodes}
-        for future in as_completed(futures):
-            completed += 1
-            res = future.result()
-            if res:
-                results.append(res)
-            now = time.time()
-            if now - last_print >= PROGRESS_PRINT_INTERVAL or completed == total:
-                print(f"\r进度：{completed}/{total} ({(completed/total)*100:.1f}%)", end="", flush=True)
-                last_print = now
-
-    print("\nTCP 测试完成！")
+    log("信息", f"TCP 测试（{total} 候选）")
+    results = _run_async(run_tcp_tests(nodes, MAX_WORKERS))
     if not results:
-        print("没有通过成功率筛选的节点，请检查网络或降低 MIN_SUCCESS_RATE。")
-        sys.exit(0)
-
+        fail("没有通过成功率筛选的节点")
     results.sort(key=lambda x: (-x[3], x[1]))
     latency_map = {node: lat for node, lat, _, _ in results}
-
     if USE_GLOBAL_MODE:
         candidates = [node for node, _, _, _ in results[:BANDWIDTH_CANDIDATES]]
-        print(f"\nTCP 最优前 {len(candidates)} 个节点进入候选池。")
+        log("信息", f"TCP 候选池 {len(candidates)} 个节点")
     else:
         country_nodes = defaultdict(list)
         for node_str, lat, country, succ in results:
             country_nodes[country].append((node_str, lat, succ))
-
         total_countries = len(country_nodes)
         base_limit = max(1, BANDWIDTH_CANDIDATES // total_countries)
         candidates = []
@@ -1843,32 +1816,54 @@ def main():
             limit = min(len(nodes_sorted), base_limit)
             for node_str, lat, succ in nodes_sorted[:limit]:
                 candidates.append(node_str)
-        print(f"\n各国家候选池分配：共 {total_countries} 个国家，每国最多 {base_limit} 个候选，总计 {len(candidates)} 个节点进入候选池。")
-
+        log("信息", f"分国家候选池：{total_countries} 国，每国 ≤{base_limit}，合计 {len(candidates)}")
     if not candidates:
-        print("没有候选节点，退出。")
-        sys.exit(0)
-
-    candidates_after_availability, avail_ip_info, avail_exit_details = availability_filter_with_retry(candidates)
-    candidates_after_http, http_latency_map, http_jitter_map = http_server_filter(candidates_after_availability, cfg)
-
+        fail("没有候选节点，退出")
+    candidates_after_availability, avail_ip_info, avail_latency_map, avail_jitter_map = _run_async(
+        availability_filter_with_retry_async(candidates)
+    )
+    if HTTP_LATENCY_ENABLED:
+        http_latency_map = avail_latency_map
+        http_jitter_map = avail_jitter_map
+    else:
+        http_latency_map = {}
+        http_jitter_map = {}
     bw_results = []
     for attempt in range(1, BANDWIDTH_RETRY_MAX + 1):
-        print(f"\n[带宽测速] 第 {attempt} 轮测试...")
-        bw_results = bandwidth_filter(candidates_after_http)
+        log("信息", f"带宽测速 第 {attempt}/{BANDWIDTH_RETRY_MAX} 轮（{len(candidates_after_availability)} 候选）")
+        bw_results = _run_async(bandwidth_filter_async(candidates_after_availability))
         if bw_results:
+            log("信息", f"带宽测速通过 {len(bw_results)} 个节点")
             break
+        log("信息", "带宽测速通过 0 个节点")
         if attempt < BANDWIDTH_RETRY_MAX:
-            print(f"本轮测速无有效结果，等待 {BANDWIDTH_RETRY_DELAY} 秒后重试...")
+            log("警告", f"本轮测速 0 结果，等待 {BANDWIDTH_RETRY_DELAY}s 重试")
             time.sleep(BANDWIDTH_RETRY_DELAY)
-
     if not bw_results:
-        print("\n带宽测速多次重试仍无有效结果，将使用 TCP 筛选结果作为最终节点。")
+        log("错误", "带宽测速重试后仍 0 结果，降级用 TCP 排序")
         send_wxpusher_notification(
             content=f"带宽测速经 {BANDWIDTH_RETRY_MAX} 轮尝试后仍无有效结果，已降级使用 TCP 排序节点。",
             summary="带宽测速全部失败"
         )
         speed_map = {}
+        if OUTPUT_FILTER_COUNTRIES_ENABLED and OUTPUT_ALLOWED_COUNTRIES:
+            allowed_set = {c.upper() for c in OUTPUT_ALLOWED_COUNTRIES}
+            before = len(results)
+            filtered_results = [r for r in results if '#' in r[0] and r[0].split('#')[-1].split()[0].upper() in allowed_set]
+            after = len(filtered_results)
+            if filtered_results:
+                results = filtered_results
+                if not USE_GLOBAL_MODE:
+                    country_nodes = defaultdict(list)
+                    for node_str, lat, country, succ in results:
+                        country_nodes[country].append((node_str, lat, succ))
+                log("信息", f"输出白名单过滤：{before} → {after}")
+            else:
+                log("警告", f"输出白名单过滤后 0 结果，降级用未过滤 {before} 节点")
+                send_wxpusher_notification(
+                    content=f"ip.txt 输出白名单过滤后仍无有效结果（允许国家：{', '.join(sorted(allowed_set))}），已降级使用未过滤的 {before} 个节点写入 ip.txt。",
+                    summary="ip.txt 白名单过滤全部失败"
+                )
         if USE_GLOBAL_MODE:
             final_selected = [node for node, _, _, _ in results[:GLOBAL_TOP_N]]
         else:
@@ -1889,9 +1884,21 @@ def main():
             penalty = 1.0 + TCP_LATENCY_WEIGHT * tcp_lat + HTTP_LATENCY_WEIGHT * http_lat_sec + JITTER_WEIGHT * http_jitter_sec
             score = (SPEED_WEIGHT * speed) / penalty
             scored_nodes.append((node, score, speed, tcp_lat, http_lat))
-
         scored_nodes.sort(key=lambda x: x[1], reverse=True)
-
+        if OUTPUT_FILTER_COUNTRIES_ENABLED and OUTPUT_ALLOWED_COUNTRIES:
+            allowed_set = {c.upper() for c in OUTPUT_ALLOWED_COUNTRIES}
+            before = len(scored_nodes)
+            filtered_scored = [it for it in scored_nodes if '#' in it[0] and it[0].split('#')[-1].split()[0].upper() in allowed_set]
+            after = len(filtered_scored)
+            if filtered_scored:
+                scored_nodes = filtered_scored
+                log("信息", f"输出白名单过滤：{before} → {after}")
+            else:
+                log("警告", f"输出白名单过滤后 0 结果，降级用未过滤 {before} 节点")
+                send_wxpusher_notification(
+                    content=f"ip.txt 输出白名单过滤后仍无有效结果（允许国家：{', '.join(sorted(allowed_set))}），已降级使用未过滤的 {before} 个节点写入 ip.txt。",
+                    summary="ip.txt 白名单过滤全部失败"
+                )
         if USE_GLOBAL_MODE:
             final_selected = [item[0] for item in scored_nodes[:GLOBAL_TOP_N]]
         else:
@@ -1908,8 +1915,7 @@ def main():
                     final_selected.append(item[0])
             score_dict = {item[0]: item[1] for item in scored_nodes}
             final_selected.sort(key=lambda n: score_dict.get(n, 0), reverse=True)
-
-        print("\n================ 最终优选节点 ================")
+        log("信息", "最终优选节点")
         for i, node in enumerate(final_selected, 1):
             speed = speed_map.get(node, 0)
             tcp_lat = latency_map.get(node, float('inf'))
@@ -1922,8 +1928,7 @@ def main():
                 line += f" 抖动 {http_jitter:.2f} ms"
             if tcp_lat != float('inf'):
                 line += f" 延迟 {tcp_lat*1000:.2f} ms"
-            print(line)
-
+            log("信息", line)
     write_ip_txt(final_selected, OUTPUT_FILE,
                  AD_HEADER_ENABLED, AD_HEADER_LINES,
                  AD_FOOTER_ENABLED, AD_FOOTER_LINES,
@@ -1932,43 +1937,32 @@ def main():
                  latency_map=latency_map,
                  http_latency_map=http_latency_map,
                  http_jitter_map=http_jitter_map)
-    print(f"\n结果已保存到 {OUTPUT_FILE}（共 {len(final_selected)} 个节点）")
-
+    log("信息", f"ip.txt（{len(final_selected)} 个节点）")
     ip_list = [node.split(':')[0] for node in final_selected]
-
     batch_update_cloudflare_dns(
-        ip_list,
-        ip_info=avail_ip_info,
-        full_bw_results=bw_results,
-        target_count=None,
-        latency_map=latency_map,
-        http_latency_map=http_latency_map,
-        http_jitter_map=http_jitter_map
+        ip_list, ip_info=avail_ip_info, full_bw_results=bw_results,
+        target_count=None, latency_map=latency_map,
+        http_latency_map=http_latency_map, http_jitter_map=http_jitter_map,
+        final_nodes=final_selected
     )
-
     sync_to_github()
 
 if __name__ == "__main__":
     import atexit
-
-    # ---- 单实例检查：已有实例在跑就直接退出 ----
     if not acquire_single_instance():
-        print("检测到本程序已在运行，本次启动自动退出。")
+        log("警告", "本程序已在运行，退出")
         sys.exit(0)
     atexit.register(release_single_instance)
-    # -------------------------------------------
-
     enable_log = ENABLE_LOGGING
     log_filename = LOG_FILE
-
     if enable_log:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        log_path = os.path.join(script_dir, log_filename)
         try:
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-            log_path = os.path.join(script_dir, log_filename)
             log_f = open(log_path, "w", encoding="utf-8")
-            print("日志已启用，输出将保存到 " + log_path)
+            log("信息", f"日志启用：{log_path}")
         except Exception as e:
-            print(f"无法打开日志文件 {log_path}: {e}")
+            log("错误", f"无法打开日志文件 {log_path}: {e}")
             log_f = None
         else:
             class _Tee:
@@ -1982,7 +1976,6 @@ if __name__ == "__main__":
                     for f in self.files:
                         f.flush()
             sys.stdout = _Tee(sys.stdout, log_f)
-
             def _close_log():
                 try:
                     sys.stdout = sys.__stdout__
@@ -1990,5 +1983,4 @@ if __name__ == "__main__":
                 except Exception:
                     pass
             atexit.register(_close_log)
-
     main()
